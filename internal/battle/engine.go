@@ -18,19 +18,24 @@ const (
 	MaxCurioSkips        = 2
 	SignalCooldownMs     = 1500
 	TurnTimeoutMs        = 15000
+	AutoTurnDelayMs      = 250
 	CurioVoteTimeoutMs   = 15000
-	MaxRecentEvents      = 12
+	MaxRecentEvents      = 16
 	MaxRecentSignals     = 6
+	MaxVulnerableStacks  = 5
+	MaxGrowthStacks      = 5
 )
 
 type CreateRoomRequest struct {
-	RoomCode          string              `json:"roomCode"`
-	RegionID          string              `json:"regionId"`
-	DurationMinutes   int                 `json:"durationMinutes"` // 3, 6, or 12
-	Affixes           []string            `json:"affixes"`
-	SharedVisualTheme string              `json:"sharedVisualTheme"`
-	SharedVisualOwner string              `json:"sharedVisualOwner"`
-	Players           []RoomPlayerSeed    `json:"players"`
+	RoomCode          string           `json:"roomCode"`
+	RegionID          string           `json:"regionId"`
+	DurationMinutes   int              `json:"durationMinutes"` // 3, 6, or 12
+	Affixes           []string         `json:"affixes"`
+	FormationID       string           `json:"formationId"`
+	WeeklyAffixID     string           `json:"weeklyAffixId"` // Frozen at room creation; defaults to CurrentWeeklyWuXing(now)
+	SharedVisualTheme string           `json:"sharedVisualTheme"`
+	SharedVisualOwner string           `json:"sharedVisualOwner"`
+	Players           []RoomPlayerSeed `json:"players"`
 }
 
 type RoomPlayerSeed struct {
@@ -38,50 +43,67 @@ type RoomPlayerSeed struct {
 	Nickname       string `json:"nickname"`
 	SpiritID       string `json:"spiritId"`
 	SpiritLevel    int    `json:"spiritLevel"`
+	OpeningSkillID string `json:"openingSkillId"`
+	Passive1ID     string `json:"passive1Id"`
+	Passive2ID     string `json:"passive2Id"`
 	EquippedSkinID string `json:"equippedSkinId"`
 	EmotePackID    string `json:"emotePackId"`
+	IsAI           bool   `json:"isAi"`
 }
 
 type ActorSnapshot struct {
-	ActorID        string  `json:"actorId"`
-	PlayerID       string  `json:"playerId"`
-	Side           string  `json:"side"` // hero, enemy
-	SpeciesID      string  `json:"speciesId"`
-	Name           string  `json:"name"`
-	Role           string  `json:"role"`
-	DirectionID    string  `json:"directionId"`
-	AnimAction     string  `json:"animAction"`
-	EquippedSkinID string  `json:"equippedSkinId"`
-	SlotIndex      int     `json:"slotIndex"`
-	PosX           float64 `json:"posX"`
-	PosY           float64 `json:"posY"`
-	HP             int     `json:"hp"`
-	MaxHP          int     `json:"maxHp"`
-	Shield         int     `json:"shield"`
-	ATB            int     `json:"atb"`
-	Alive          bool    `json:"alive"`
-	Connected      bool    `json:"connected"`
-	Guarding       bool    `json:"guarding"`
-	Stunned        bool    `json:"stunned"`
-	DebuffTurns    int     `json:"debuffTurns"`
-	DamageDealt    int     `json:"damageDealt"`
-	HealingDone    int     `json:"healingDone"`
-	ShieldGranted  int     `json:"shieldGranted"`
+	ActorID          string  `json:"actorId"`
+	PlayerID         string  `json:"playerId"`
+	Side             string  `json:"side"` // hero, enemy
+	SpeciesID        string  `json:"speciesId"`
+	Name             string  `json:"name"`
+	Role             string  `json:"role"`
+	DirectionID      string  `json:"directionId"`
+	AnimAction       string  `json:"animAction"`
+	EquippedSkinID   string  `json:"equippedSkinId"`
+	OpeningSkillID   string  `json:"openingSkillId"`
+	Passive1ID       string  `json:"passive1Id"`
+	Passive2ID       string  `json:"passive2Id"`
+	SlotIndex        int     `json:"slotIndex"`
+	PosX             float64 `json:"posX"`
+	PosY             float64 `json:"posY"`
+	HP               int     `json:"hp"`
+	MaxHP            int     `json:"maxHp"`
+	Shield           int     `json:"shield"`
+	ATB              int     `json:"atb"`
+	Alive            bool    `json:"alive"`
+	Connected        bool    `json:"connected"`
+	Guarding         bool    `json:"guarding"`
+	Stunned          bool    `json:"stunned"`
+	DebuffTurns      int     `json:"debuffTurns"`
+	WeakenTurns      int     `json:"weakenTurns"`
+	VulnerableStacks int     `json:"vulnerableStacks"`
+	GrowthStacks     int     `json:"growthStacks"`
+	ReviveMark       bool    `json:"reviveMark"`
+	ControlImmune    int     `json:"controlImmune"`
+	ReflectTurns     int     `json:"reflectTurns"`
+	Charging         bool    `json:"charging"`
+	ChargeSkill      string  `json:"chargeSkill"`
+	AutoPlay         bool    `json:"autoPlay"`
+	IsAI             bool    `json:"isAi"`
+	DamageDealt      int     `json:"damageDealt"`
+	HealingDone      int     `json:"healingDone"`
+	ShieldGranted    int     `json:"shieldGranted"`
 }
 
 type FxEvent struct {
-	Seq          int64   `json:"seq"`
-	FxID         string  `json:"fxId"`
-	SourceActor  string  `json:"sourceActor"`
-	TargetActor  string  `json:"targetActor"`
-	ActionName   string  `json:"actionName"`
-	Amount       int     `json:"amount"`
-	IsHeal       bool    `json:"isHeal"`
-	IsShield     bool    `json:"isShield"`
-	IsCrit       bool    `json:"isCrit"`
-	PosX         float64 `json:"posX"`
-	PosY         float64 `json:"posY"`
-	TimestampMs  int64   `json:"timestampMs"`
+	Seq         int64   `json:"seq"`
+	FxID        string  `json:"fxId"`
+	SourceActor string  `json:"sourceActor"`
+	TargetActor string  `json:"targetActor"`
+	ActionName  string  `json:"actionName"`
+	Amount      int     `json:"amount"`
+	IsHeal      bool    `json:"isHeal"`
+	IsShield    bool    `json:"isShield"`
+	IsCrit      bool    `json:"isCrit"`
+	PosX        float64 `json:"posX"`
+	PosY        float64 `json:"posY"`
+	TimestampMs int64   `json:"timestampMs"`
 }
 
 type QuickSignalEvent struct {
@@ -106,7 +128,7 @@ type BattleSnapshot struct {
 	RegionID          string             `json:"regionId"`
 	RegionName        string             `json:"regionName"`
 	PlateKey          string             `json:"plateKey"`
-	Phase             string             `json:"phase"` // active, curio_vote, finished
+	Phase             string             `json:"phase"`  // active, curio_vote, finished
 	Result            string             `json:"result"` // "", victory, defeat, extracted
 	Tick              int64              `json:"tick"`
 	ElapsedMs         int64              `json:"elapsedMs"`
@@ -124,6 +146,12 @@ type BattleSnapshot struct {
 	MaxResonance      int                `json:"maxResonance"`
 	SynergyName       string             `json:"synergyName"`
 	SynergyDesc       string             `json:"synergyDesc"`
+	FormationID       string             `json:"formationId"`
+	FormationName     string             `json:"formationName"`
+	WeeklyAffixID     string             `json:"weeklyAffixId"`
+	WeeklyAffixName   string             `json:"weeklyAffixName"`
+	WeeklyAffixDesc   string             `json:"weeklyAffixDesc"`
+	PolarityMode      string             `json:"polarityMode"` // "", spirit_surge, blade_edge
 	Affixes           []string           `json:"affixes"`
 	SharedVisualTheme string             `json:"sharedVisualTheme"`
 	SharedVisualOwner string             `json:"sharedVisualOwner"`
@@ -147,12 +175,15 @@ type SettlementPlayer struct {
 	HealingDone   int    `json:"healingDone"`
 	ShieldGranted int    `json:"shieldGranted"`
 	Survived      bool   `json:"survived"`
+	IsAI          bool   `json:"isAi"`
 }
 
 type SettlementPayload struct {
 	BattleID          string             `json:"battleId"`
 	RoomCode          string             `json:"roomCode"`
 	RegionID          string             `json:"regionId"`
+	WeeklyAffixID     string             `json:"weeklyAffixId"`
+	FormationID       string             `json:"formationId"`
 	Result            string             `json:"result"`
 	WavesCleared      int                `json:"wavesCleared"`
 	DurationMs        int64              `json:"durationMs"`
@@ -169,24 +200,32 @@ type SettlementPayload struct {
 }
 
 type ClientCommand struct {
-	Type        string `json:"type"` // action, resonance, curio_vote, curio_reroll, curio_skip, quick_signal, extract, ping
-	Action      string `json:"action"` // basic, skill1, skill2, guard
-	TargetID    string `json:"targetId"`
-	CurioID     string `json:"curioId"`
-	SignalCode  string `json:"signalCode"`
-	ClientTime  int64  `json:"clientTime"`
+	Type       string `json:"type"`   // action, resonance, curio_vote, curio_reroll, curio_skip, quick_signal, extract, toggle_auto, ping
+	Action     string `json:"action"` // basic, skill1, skill2, skill3, guard
+	TargetID   string `json:"targetId"`
+	CurioID    string `json:"curioId"`
+	SignalCode string `json:"signalCode"`
+	ClientTime int64  `json:"clientTime"`
 }
 
 type actorRuntime struct {
 	ActorSnapshot
-	ATK          int
-	DEF          int
-	SPD          int
-	SessionID    uint64
-	EmotePackID  string
-	LastSignalMs int64
-	EverDowned   bool
-	TauntTurns   int
+	ATK                 int
+	DEF                 int
+	SPD                 int
+	SessionID           uint64
+	EmotePackID         string
+	LastSignalMs        int64
+	EverDowned          bool
+	TauntTurns          int
+	MirrorDiscount      bool
+	EarthEmpowered      bool
+	ChargeSuppressed    bool
+	BossActionCount     int
+	LastGrowthCycle     int
+	LastPursuitCycle    int
+	LastGuardResCycle   int
+	LastHealShieldCycle int
 }
 
 type Room struct {
@@ -195,6 +234,8 @@ type Room struct {
 	BattleID          string
 	RoomCode          string
 	Region            RegionSpec
+	Formation         FormationSpec
+	WeeklyAffix       WeeklyWuXingSpec
 	DurationMinutes   int
 	Affixes           []string
 	SharedVisualTheme string
@@ -217,6 +258,9 @@ type Room struct {
 	SynergyDesc     string
 	SynergyResPct   int
 	SynergyShield   int
+	PolarityMode    string
+	HeroTurnCounter int
+	ClaimedTargetID string
 
 	AtkBonusPct       int
 	SpdBonusPct       int
@@ -224,6 +268,8 @@ type Room struct {
 	ResonanceBonusPct int
 	WaveShieldBonus   int
 	ShardsBonusPct    int
+	BreakBonusPct     int
+	VulnBonusPct      int
 
 	RerollsLeft  int
 	SkipsLeft    int
@@ -233,7 +279,7 @@ type Room struct {
 	CurioVotes   map[string]string
 	BossDefeated bool
 
-	Heroes []*actorRuntime
+	Heroes  []*actorRuntime
 	Enemies []*actorRuntime
 
 	EventSeq      int64
@@ -256,6 +302,13 @@ func NewRoom(battleID string, req CreateRoomRequest, onSettle func(SettlementPay
 		duration = 6
 	}
 	region := FindRegion(req.RegionID)
+	formation := FindFormation(req.FormationID)
+	weekly, ok := FindWeeklyWuXing(req.WeeklyAffixID)
+	if !ok {
+		// Freeze the current UTC+8 Monday 05:00 WuXing rotation onto this room instance
+		weekly = CurrentWeeklyWuXing(time.Now())
+	}
+
 	affixes := make([]string, 0, len(req.Affixes))
 	for _, a := range req.Affixes {
 		if a == "swift_tide" || a == "twin_boss" || a == "endless" {
@@ -274,6 +327,8 @@ func NewRoom(battleID string, req CreateRoomRequest, onSettle func(SettlementPay
 		BattleID:          battleID,
 		RoomCode:          req.RoomCode,
 		Region:            region,
+		Formation:         formation,
+		WeeklyAffix:       weekly,
 		DurationMinutes:   duration,
 		Affixes:           affixes,
 		SharedVisualTheme: req.SharedVisualTheme,
@@ -295,6 +350,23 @@ func NewRoom(battleID string, req CreateRoomRequest, onSettle func(SettlementPay
 		subscribers:       make(map[uint64]chan []byte),
 	}
 
+	if weekly.ID == "wuxing_water" {
+		r.PolarityMode = "spirit_surge"
+	}
+
+	// Apply free Daoist Formation baseline effects
+	switch formation.ID {
+	case "tianfu":
+		r.AtkBonusPct += 8
+	case "dizai":
+		r.WaveShieldBonus += 120
+	case "yunchui":
+		r.HealBonusPct += 14
+	case "huyi":
+		r.VulnBonusPct += 3
+		r.ResonanceBonusPct += 10
+	}
+
 	distinctRoles := make(map[string]bool)
 	for i, p := range req.Players {
 		spec := FindSpirit(p.SpiritID)
@@ -306,8 +378,14 @@ func NewRoom(battleID string, req CreateRoomRequest, onSettle func(SettlementPay
 		if level > 20 {
 			level = 20
 		}
+		openingID, passive1ID, passive2ID := NormalizeSpiritLoadout(spec, p.OpeningSkillID, p.Passive1ID, p.Passive2ID)
+
 		// Painless deterministic growth curve (never paywalled)
 		lvlScale := 1.0 + float64(level-1)*0.04
+		defScale := lvlScale
+		if formation.ID == "dizai" {
+			defScale *= 1.12
+		}
 		slot := region.HeroSlots[i%len(region.HeroSlots)]
 		maxHP := int(math.Round(float64(spec.MaxHP) * lvlScale))
 		hero := &actorRuntime{
@@ -321,15 +399,21 @@ func NewRoom(battleID string, req CreateRoomRequest, onSettle func(SettlementPay
 				DirectionID:    "front_right_3_4",
 				AnimAction:     "idle",
 				EquippedSkinID: p.EquippedSkinID,
+				OpeningSkillID: openingID,
+				Passive1ID:     passive1ID,
+				Passive2ID:     passive2ID,
 				SlotIndex:      i,
 				PosX:           slot[0],
 				PosY:           slot[1],
 				HP:             maxHP,
 				MaxHP:          maxHP,
 				Alive:          true,
+				Connected:      p.IsAI,
+				AutoPlay:       p.IsAI,
+				IsAI:           p.IsAI,
 			},
 			ATK:         int(math.Round(float64(spec.ATK) * lvlScale)),
-			DEF:         int(math.Round(float64(spec.DEF) * lvlScale)),
+			DEF:         int(math.Round(float64(spec.DEF) * defScale)),
 			SPD:         spec.SPD,
 			EmotePackID: p.EmotePackID,
 		}
@@ -359,8 +443,20 @@ func (r *Room) spawnWaveLocked(wave int) {
 	r.Enemies = r.Enemies[:0]
 	r.ActiveActorID = ""
 	r.TurnRemainingMs = 0
+	r.ClaimedTargetID = ""
 
-	// Apply wave shields from synergy + curios
+	// Reward unconsumed ReviveMark at wave boundary into Team Resonance
+	if wave > 1 {
+		for _, h := range r.Heroes {
+			if h.Alive && h.ReviveMark {
+				h.ReviveMark = false
+				r.addResonanceLocked(25)
+				r.pushEventLocked("growth-awakening", h.ActorID, h.ActorID, "回生余泽 · 共鸣 +25", 0, false, false, false, h.PosX, h.PosY)
+			}
+		}
+	}
+
+	// Apply wave shields & formation start bonuses
 	totalWaveShield := r.SynergyShield + r.WaveShieldBonus
 	for _, h := range r.Heroes {
 		if h.Alive {
@@ -368,6 +464,9 @@ func (r *Room) spawnWaveLocked(wave int) {
 			h.AnimAction = "idle"
 			if totalWaveShield > 0 {
 				h.Shield += totalWaveShield
+			}
+			if r.Formation.ID == "fengyang" {
+				h.ATB += 120
 			}
 		}
 	}
@@ -391,7 +490,7 @@ func (r *Room) spawnWaveLocked(wave int) {
 			if bossCount == 2 {
 				hp = int(math.Round(float64(hp) * 0.72))
 			}
-			r.Enemies = append(r.Enemies, &actorRuntime{
+			e := &actorRuntime{
 				ActorSnapshot: ActorSnapshot{
 					ActorID:     fmt.Sprintf("boss_%d_%d", wave, i+1),
 					Side:        "enemy",
@@ -410,13 +509,16 @@ func (r *Room) spawnWaveLocked(wave int) {
 				ATK: int(math.Round(145 * r.Region.DifficultyMult * (1.0 + float64(wave-1)*0.10))),
 				DEF: 76,
 				SPD: 100,
-			})
+			}
+			if r.WeeklyAffix.ID == "wuxing_metal" {
+				e.Shield = int(math.Round(float64(e.MaxHP) * 0.08))
+			}
+			r.Enemies = append(r.Enemies, e)
 		}
-		// One escort mob if single boss
 		if bossCount == 1 {
 			pos := r.Region.EnemySlots[0]
 			hp := int(math.Round(650 * diff))
-			r.Enemies = append(r.Enemies, &actorRuntime{
+			escort := &actorRuntime{
 				ActorSnapshot: ActorSnapshot{
 					ActorID:     fmt.Sprintf("mob_%d_escort", wave),
 					Side:        "enemy",
@@ -435,38 +537,98 @@ func (r *Room) spawnWaveLocked(wave int) {
 				ATK: int(math.Round(96 * r.Region.DifficultyMult)),
 				DEF: 44,
 				SPD: 92,
-			})
+			}
+			if r.WeeklyAffix.ID == "wuxing_metal" {
+				escort.Shield = int(math.Round(float64(escort.MaxHP) * 0.08))
+			}
+			r.Enemies = append(r.Enemies, escort)
 		}
-		return
+	} else {
+		mobCount := 2
+		if len(r.Heroes) >= 3 || wave >= 2 {
+			mobCount = 3
+		}
+		for i := 0; i < mobCount; i++ {
+			pos := r.Region.EnemySlots[i%len(r.Region.EnemySlots)]
+			hp := int(math.Round(680 * diff))
+			mob := &actorRuntime{
+				ActorSnapshot: ActorSnapshot{
+					ActorID:     fmt.Sprintf("mob_%d_%d", wave, i+1),
+					Side:        "enemy",
+					SpeciesID:   "mob_001",
+					Name:        fmt.Sprintf("苔团%d号", i+1),
+					Role:        "mob",
+					DirectionID: "front_left_3_4",
+					AnimAction:  "idle",
+					SlotIndex:   i,
+					PosX:        pos[0],
+					PosY:        pos[1],
+					HP:          hp,
+					MaxHP:       hp,
+					Alive:       true,
+				},
+				ATK: int(math.Round(94 * r.Region.DifficultyMult * (1.0 + float64(wave-1)*0.08))),
+				DEF: 42,
+				SPD: 90 + i*4,
+			}
+			if r.WeeklyAffix.ID == "wuxing_metal" {
+				mob.Shield = int(math.Round(float64(mob.MaxHP) * 0.08))
+			}
+			r.Enemies = append(r.Enemies, mob)
+		}
 	}
 
-	mobCount := 2
-	if len(r.Heroes) >= 3 || wave >= 2 {
-		mobCount = 3
-	}
-	for i := 0; i < mobCount; i++ {
-		pos := r.Region.EnemySlots[i%len(r.Region.EnemySlots)]
-		hp := int(math.Round(680 * diff))
-		r.Enemies = append(r.Enemies, &actorRuntime{
-			ActorSnapshot: ActorSnapshot{
-				ActorID:     fmt.Sprintf("mob_%d_%d", wave, i+1),
-				Side:        "enemy",
-				SpeciesID:   "mob_001",
-				Name:        fmt.Sprintf("苔团%d号", i+1),
-				Role:        "mob",
-				DirectionID: "front_left_3_4",
-				AnimAction:  "idle",
-				SlotIndex:   i,
-				PosX:        pos[0],
-				PosY:        pos[1],
-				HP:          hp,
-				MaxHP:       hp,
-				Alive:       true,
-			},
-			ATK: int(math.Round(94 * r.Region.DifficultyMult * (1.0 + float64(wave-1)*0.08))),
-			DEF: 42,
-			SPD: 90 + i*4,
-		})
+	// Execute each alive hero's free Opening Skill (capped so duplicate openings don't overstack wildly)
+	appliedOpening := make(map[string]bool)
+	for _, h := range r.Heroes {
+		if !h.Alive {
+			continue
+		}
+		switch h.OpeningSkillID {
+		case "open_qingxin_barrier":
+			if !appliedOpening[h.OpeningSkillID] {
+				appliedOpening[h.OpeningSkillID] = true
+				for _, ally := range r.Heroes {
+					if ally.Alive {
+						if ally.ControlImmune < 2 {
+							ally.ControlImmune++
+						}
+						sh := r.scaleShieldLocked(160)
+						ally.Shield += sh
+						h.ShieldGranted += sh
+					}
+				}
+				r.pushEventLocked("jade-shield", h.ActorID, h.ActorID, "开场·清心玄罩", 160, false, true, false, h.PosX, h.PosY)
+			}
+		case "open_gourd_omen":
+			if !appliedOpening[h.OpeningSkillID] {
+				appliedOpening[h.OpeningSkillID] = true
+				if target := r.pickEnemyByPolicyLocked("", "highest_hp_enemy"); target != nil {
+					r.addVulnerabilityLocked(target, 1)
+					r.pushEventLocked("sigil-strengthen", h.ActorID, target.ActorID, "开场·青葫先机(破绽)", 0, false, false, false, target.PosX, target.PosY)
+				}
+				if r.TeamOrbEnergy < MaxOrbEnergy {
+					r.TeamOrbEnergy++
+				}
+			}
+		case "open_spring_blossom":
+			if !appliedOpening[h.OpeningSkillID] {
+				appliedOpening[h.OpeningSkillID] = true
+				for _, ally := range r.Heroes {
+					if ally.Alive {
+						ally.ATB += 150
+					}
+				}
+				r.pushEventLocked("peach-bloom", h.ActorID, h.ActorID, "开场·春风拂阵", 0, false, false, false, h.PosX, h.PosY)
+			}
+		case "open_mirror_copy":
+			h.MirrorDiscount = true
+			if !appliedOpening[h.OpeningSkillID] {
+				appliedOpening[h.OpeningSkillID] = true
+				r.addResonanceLocked(16)
+				r.pushEventLocked("growth-awakening", h.ActorID, h.ActorID, "开场·玄镜映法", 0, false, false, false, h.PosX, h.PosY)
+			}
+		}
 	}
 }
 
@@ -549,7 +711,8 @@ func (r *Room) Step(dtMs int64) (BattleSnapshot, *SettlementPayload) {
 		r.TurnRemainingMs -= dtMs
 		if r.TurnRemainingMs <= 0 {
 			if h := r.findHeroByActorLocked(r.ActiveActorID); h != nil {
-				r.executeHeroActionLocked(h, "basic", "")
+				act, tgt := r.chooseSmartAutoActionLocked(h)
+				r.executeHeroActionLocked(h, act, tgt)
 			} else {
 				r.ActiveActorID = ""
 			}
@@ -562,6 +725,10 @@ func (r *Room) Step(dtMs int64) (BattleSnapshot, *SettlementPayload) {
 	affixMult := 1.0
 	if HasAffix(r.Affixes, "swift_tide") {
 		affixMult = 1.2
+	}
+	enemySpeedMult := affixMult
+	if r.WeeklyAffix.ID == "wuxing_water" {
+		enemySpeedMult *= 1.08
 	}
 	dtSec := float64(dtMs) / 1000.0
 	var ready *actorRuntime
@@ -579,7 +746,7 @@ func (r *Room) Step(dtMs int64) (BattleSnapshot, *SettlementPayload) {
 		if !e.Alive {
 			continue
 		}
-		spd := float64(e.SPD) * affixMult
+		spd := float64(e.SPD) * enemySpeedMult
 		e.ATB += int(math.Round(spd * 8.5 * dtSec))
 		if e.ATB >= ATBThreshold && (ready == nil || e.ATB > ready.ATB) {
 			ready = e
@@ -594,17 +761,21 @@ func (r *Room) Step(dtMs int64) (BattleSnapshot, *SettlementPayload) {
 		if ready.Stunned {
 			ready.Stunned = false
 			ready.AnimAction = "idle"
-			r.pushEventLocked("control-lock", ready.ActorID, ready.ActorID, "玄墨禁锢解除", 0, false, false, false, ready.PosX, ready.PosY)
+			r.pushEventLocked("control-lock", ready.ActorID, ready.ActorID, "禁锢解除", 0, false, false, false, ready.PosX, ready.PosY)
 		} else if ready.Side == "hero" {
 			ready.Guarding = false
+			if ready.ReflectTurns > 0 {
+				ready.ReflectTurns--
+			}
 			if r.TeamOrbEnergy < MaxOrbEnergy {
 				r.TeamOrbEnergy++
 			}
 			r.ActiveActorID = ready.ActorID
 			r.TurnRemainingMs = TurnTimeoutMs
-			// If player is offline, auto-act after brief grace instead of stalling party
-			if !ready.Connected && r.TurnRemainingMs > 2500 {
-				r.TurnRemainingMs = 2500
+			if ready.IsAI || ready.AutoPlay {
+				r.TurnRemainingMs = AutoTurnDelayMs
+			} else if !ready.Connected && r.TurnRemainingMs > 2000 {
+				r.TurnRemainingMs = 2000
 			}
 		} else {
 			r.executeEnemyTurnLocked(ready)
@@ -636,6 +807,13 @@ func (r *Room) HandleCommand(playerID string, cmd ClientCommand) (BattleSnapshot
 		r.executeHeroActionLocked(hero, cmd.Action, cmd.TargetID)
 		settlement := r.checkWaveAndOutcomeLocked()
 		return r.snapshotLocked(), settlement, nil
+
+	case "toggle_auto":
+		hero.AutoPlay = !hero.AutoPlay
+		if hero.AutoPlay && r.ActiveActorID == hero.ActorID && r.TurnRemainingMs > AutoTurnDelayMs {
+			r.TurnRemainingMs = AutoTurnDelayMs
+		}
+		return r.snapshotLocked(), nil, nil
 
 	case "resonance":
 		if r.Phase != "active" {
@@ -705,6 +883,12 @@ func (r *Room) HandleCommand(playerID string, cmd ClientCommand) (BattleSnapshot
 			return r.snapshotLocked(), nil, fmt.Errorf("unknown signalCode %q", cmd.SignalCode)
 		}
 		hero.LastSignalMs = r.ElapsedMs
+		// focus_fire claims priority target for smart AI & teammates (borrowed from battle-script CLAIMED_BY_ROLE)
+		if cmd.SignalCode == "focus_fire" {
+			if t := r.pickPriorityEnemyLocked(); t != nil {
+				r.ClaimedTargetID = t.ActorID
+			}
+		}
 		r.EventSeq++
 		r.RecentSignals = append(r.RecentSignals, QuickSignalEvent{
 			Seq:         r.EventSeq,
@@ -747,16 +931,151 @@ func quickSignalLabel(code string) string {
 	}
 }
 
+// chooseSmartAutoActionLocked implements deterministic rule-table battle AI (borrowed from xuanming battle-script.md).
+func (r *Room) chooseSmartAutoActionLocked(hero *actorRuntime) (string, string) {
+	spec := FindSpirit(hero.SpeciesID)
+	chargingBoss := r.findChargingEnemyLocked()
+	claimed := r.pickEnemyLocked(r.ClaimedTargetID)
+	if claimed == nil {
+		claimed = r.pickPriorityEnemyLocked()
+	}
+	targetID := ""
+	if claimed != nil {
+		targetID = claimed.ActorID
+	}
+
+	// Rule 1: Emergency heal / ReviveMark for healer
+	if spec.ID == "char_004" {
+		lowest := r.pickLowestHPAllyLocked()
+		if lowest != nil && float64(lowest.HP)/float64(lowest.MaxHP) < 0.35 && !lowest.ReviveMark && r.canAffordSkillLocked(hero, spec.Skill3Cost) {
+			return "skill3", lowest.ActorID
+		}
+		if lowest != nil && float64(lowest.HP)/float64(lowest.MaxHP) < 0.65 && r.canAffordSkillLocked(hero, spec.Skill1Cost) {
+			return "skill1", lowest.ActorID
+		}
+	}
+
+	// Rule 2: Cleanse stunned / debuffed allies
+	if (spec.ID == "char_002" || spec.ID == "char_004") && r.anyAllyDebuffedLocked() && r.canAffordSkillLocked(hero, spec.Skill2Cost) {
+		return "skill2", ""
+	}
+
+	// Rule 3: Counter telegraphed Boss charge!
+	if chargingBoss != nil {
+		if spec.ID == "char_001" && r.canAffordSkillLocked(hero, spec.Skill3Cost) {
+			return "skill3", chargingBoss.ActorID
+		}
+		if spec.ID == "char_003" {
+			if r.canAffordSkillLocked(hero, spec.Skill2Cost) {
+				return "skill2", ""
+			}
+			return "guard", ""
+		}
+		targetID = chargingBoss.ActorID
+	}
+
+	// Rule 4: Tank taunt & reflect wall maintenance
+	if spec.ID == "char_003" {
+		if hero.ReflectTurns == 0 && r.canAffordSkillLocked(hero, spec.Skill3Cost) {
+			return "skill3", ""
+		}
+		if hero.TauntTurns == 0 && r.canAffordSkillLocked(hero, spec.Skill1Cost) {
+			return "skill1", targetID
+		}
+		if r.canAffordSkillLocked(hero, spec.Skill2Cost) {
+			return "skill2", ""
+		}
+		return "basic", targetID
+	}
+
+	// Rule 5: Water week Blade Edge favors boosted basic when low orb
+	if r.PolarityMode == "blade_edge" && r.TeamOrbEnergy <= 2 {
+		return "basic", targetID
+	}
+
+	// Rule 6: Vulnerability & DPS combo
+	switch spec.ID {
+	case "char_001":
+		if claimed != nil && claimed.Shield > 0 && r.canAffordSkillLocked(hero, spec.Skill3Cost) {
+			return "skill3", claimed.ActorID
+		}
+		if r.aliveEnemyCountLocked() >= 2 && r.hasAnyVulnerableEnemyLocked(2) && r.canAffordSkillLocked(hero, spec.Skill2Cost) {
+			return "skill2", ""
+		}
+		if r.canAffordSkillLocked(hero, spec.Skill1Cost) {
+			return "skill1", targetID
+		}
+	case "char_002":
+		if !r.hasAnyVulnerableEnemyLocked(1) && r.canAffordSkillLocked(hero, spec.Skill1Cost) {
+			return "skill1", ""
+		}
+		if r.canAffordSkillLocked(hero, spec.Skill3Cost) {
+			return "skill3", targetID
+		}
+		if r.canAffordSkillLocked(hero, spec.Skill1Cost) {
+			return "skill1", ""
+		}
+	case "char_004":
+		lowest := r.pickLowestHPAllyLocked()
+		if lowest != nil && !lowest.ReviveMark && r.canAffordSkillLocked(hero, spec.Skill3Cost) {
+			return "skill3", lowest.ActorID
+		}
+	}
+	return "basic", targetID
+}
+
+func (r *Room) canAffordSkillLocked(hero *actorRuntime, baseCost int) bool {
+	return r.TeamOrbEnergy >= r.effectiveSkillCostLocked(hero, baseCost)
+}
+
+func (r *Room) effectiveSkillCostLocked(hero *actorRuntime, baseCost int) int {
+	if baseCost <= 0 {
+		return 0
+	}
+	cost := baseCost
+	if hero.MirrorDiscount {
+		cost--
+	}
+	if r.PolarityMode == "spirit_surge" {
+		cost--
+	}
+	if cost < 1 {
+		cost = 1
+	}
+	return cost
+}
+
+func (r *Room) consumeSkillCostLocked(hero *actorRuntime, baseCost int) bool {
+	cost := r.effectiveSkillCostLocked(hero, baseCost)
+	if r.TeamOrbEnergy < cost {
+		return false
+	}
+	r.TeamOrbEnergy -= cost
+	if hero.MirrorDiscount {
+		hero.MirrorDiscount = false
+	}
+	return true
+}
+
 func (r *Room) executeHeroActionLocked(hero *actorRuntime, action string, targetID string) {
 	spec := FindSpirit(hero.SpeciesID)
 	r.ActiveActorID = ""
 	r.TurnRemainingMs = 0
+	r.HeroTurnCounter++
 
 	atkMult := 1.0 + float64(r.AtkBonusPct)/100.0
+	if hero.EarthEmpowered {
+		atkMult *= 1.10
+		hero.EarthEmpowered = false
+	}
 	healMult := 1.0 + float64(r.HealBonusPct)/100.0
 	if hero.DebuffTurns > 0 {
 		atkMult *= 0.85
 		hero.DebuffTurns--
+	}
+
+	if r.WeeklyAffix.ID == "wuxing_fire" {
+		r.addResonanceLocked(4)
 	}
 
 	switch action {
@@ -766,99 +1085,215 @@ func (r *Room) executeHeroActionLocked(hero *actorRuntime, action string, target
 		if !spec.HasGuardAction {
 			hero.AnimAction = "cast"
 		}
-		sh := int(math.Round(float64(hero.DEF)*1.6 + 140))
+		ironMult := 1.0
+		if r.heroHasPassive(hero, "pas_iron_counter") {
+			ironMult += float64(hero.GrowthStacks) * 0.12
+		}
+		sh := r.scaleShieldLocked(int(math.Round((float64(hero.DEF)*1.6 + 140) * ironMult)))
 		hero.Shield += sh
 		hero.ShieldGranted += sh
 		r.addResonanceLocked(16)
 		r.pushEventLocked("jade-shield", hero.ActorID, hero.ActorID, "玄门守势", sh, false, true, false, hero.PosX, hero.PosY)
 
 	case "skill1":
-		if r.TeamOrbEnergy < spec.Skill1Cost {
+		if !r.consumeSkillCostLocked(hero, spec.Skill1Cost) {
 			r.executeHeroBasicLocked(hero, spec, targetID, atkMult)
-			return
-		}
-		r.TeamOrbEnergy -= spec.Skill1Cost
-		hero.AnimAction = "cast"
-		r.addResonanceLocked(22)
-		switch spec.ID {
-		case "char_002": // 桃枝 AOE
-			for _, e := range r.Enemies {
-				if e.Alive {
-					dmg := r.applyDamageLocked(hero, e, float64(hero.ATK)*1.25*atkMult)
-					r.pushEventLocked(spec.Skill1Fx, hero.ActorID, e.ActorID, spec.Skill1Name, dmg, false, false, false, e.PosX, e.PosY)
-				}
-			}
-		case "char_003": // 砚山 taunt + damage
-			hero.TauntTurns = 2
-			target := r.pickEnemyLocked(targetID)
-			if target != nil {
-				dmg := r.applyDamageLocked(hero, target, float64(hero.ATK)*1.45*atkMult)
-				r.pushEventLocked(spec.Skill1Fx, hero.ActorID, target.ActorID, spec.Skill1Name, dmg, false, false, false, target.PosX, target.PosY)
-			}
-		case "char_004": // 铃溪 team heal
-			for _, ally := range r.Heroes {
-				if ally.Alive {
-					heal := int(math.Round(float64(ally.MaxHP)*0.24*healMult + 120))
-					ally.HP += heal
-					if ally.HP > ally.MaxHP {
-						ally.HP = ally.MaxHP
+		} else {
+			hero.AnimAction = "cast"
+			r.addResonanceLocked(22)
+			switch spec.ID {
+			case "char_002": // 桃枝 桃华绽放: AOE + 1 Vulnerability stack each
+				for _, e := range r.Enemies {
+					if e.Alive {
+						dmg, crit := r.applyHeroAttackLocked(hero, e, float64(hero.ATK)*1.22*atkMult, 1.0, false)
+						r.addVulnerabilityLocked(e, 1)
+						r.pushEventLocked(spec.Skill1Fx, hero.ActorID, e.ActorID, spec.Skill1Name, dmg, false, false, crit, e.PosX, e.PosY)
+						r.maybeTriggerVulnerabilityPursuitLocked(hero, e)
 					}
-					hero.HealingDone += heal
-					r.pushEventLocked(spec.Skill1Fx, hero.ActorID, ally.ActorID, spec.Skill1Name, heal, true, false, false, ally.PosX, ally.PosY)
 				}
-			}
-		default: // char_001 葫小满 high single-target slash
-			target := r.pickEnemyLocked(targetID)
-			if target != nil {
-				dmg := r.applyDamageLocked(hero, target, float64(hero.ATK)*1.95*atkMult)
-				r.pushEventLocked(spec.Skill1Fx, hero.ActorID, target.ActorID, spec.Skill1Name, dmg, false, false, true, target.PosX, target.PosY)
+			case "char_003": // 砚山 玄砚镇岳: Taunt + suppress charging Boss 30%
+				hero.TauntTurns = 2
+				target := r.pickEnemyByPolicyLocked(targetID, "highest_atk_enemy")
+				if target != nil {
+					if target.Charging {
+						target.ChargeSuppressed = true
+					}
+					dmg, crit := r.applyHeroAttackLocked(hero, target, float64(hero.ATK)*1.45*atkMult, 1.2, false)
+					r.pushEventLocked(spec.Skill1Fx, hero.ActorID, target.ActorID, spec.Skill1Name, dmg, false, false, crit, target.PosX, target.PosY)
+				}
+			case "char_004": // 铃溪 灵泉回春: Team heal + 1.35x emergency boost below 50% HP
+				for _, ally := range r.Heroes {
+					if ally.Alive {
+						base := float64(ally.MaxHP)*0.24*healMult + 120
+						if float64(ally.HP)/float64(ally.MaxHP) < 0.50 {
+							base *= 1.35
+						}
+						healed := r.applyHealLocked(hero, ally, int(math.Round(base)))
+						r.pushEventLocked(spec.Skill1Fx, hero.ActorID, ally.ActorID, spec.Skill1Name, healed, true, false, false, ally.PosX, ally.PosY)
+					}
+				}
+				if r.WeeklyAffix.ID == "wuxing_wood" {
+					r.addResonanceLocked(6)
+				}
+			default: // char_001 葫小满 青玉剑诀: high single-target + 2 Vulnerability stacks
+				target := r.pickEnemyByPolicyLocked(targetID, "lowest_hp_enemy")
+				if target != nil {
+					dmg, crit := r.applyHeroAttackLocked(hero, target, float64(hero.ATK)*1.95*atkMult, 1.0, false)
+					r.addVulnerabilityLocked(target, 2)
+					r.pushEventLocked(spec.Skill1Fx, hero.ActorID, target.ActorID, spec.Skill1Name, dmg, false, false, true || crit, target.PosX, target.PosY)
+					r.maybeTriggerVulnerabilityPursuitLocked(hero, target)
+				}
 			}
 		}
 
 	case "skill2":
-		if r.TeamOrbEnergy < spec.Skill2Cost {
+		if !r.consumeSkillCostLocked(hero, spec.Skill2Cost) {
 			r.executeHeroBasicLocked(hero, spec, targetID, atkMult)
-			return
+		} else {
+			hero.AnimAction = "cast"
+			r.addResonanceLocked(28)
+			switch spec.ID {
+			case "char_003": // 砚山 青玉护佑: Team shield + ControlImmune
+				ironMult := 1.0
+				if r.heroHasPassive(hero, "pas_iron_counter") {
+					ironMult += float64(hero.GrowthStacks) * 0.12
+				}
+				for _, ally := range r.Heroes {
+					if ally.Alive {
+						sh := r.scaleShieldLocked(int(math.Round((float64(hero.DEF)*2.1 + 180) * ironMult)))
+						ally.Shield += sh
+						if ally.ControlImmune < 2 {
+							ally.ControlImmune++
+						}
+						hero.ShieldGranted += sh
+						r.pushEventLocked(spec.Skill2Fx, hero.ActorID, ally.ActorID, spec.Skill2Name, sh, false, true, false, ally.PosX, ally.PosY)
+					}
+				}
+			case "char_002", "char_004": // 春风净邪 / 净莲祈福: Team cleanse + heal + ATB boost
+				atbGain := 150
+				if spec.ID == "char_002" {
+					atbGain = 180
+				}
+				cleansedAny := false
+				for _, ally := range r.Heroes {
+					if ally.Alive {
+						hadDebuff := ally.DebuffTurns > 0 || ally.Stunned
+						ally.DebuffTurns = 0
+						ally.Stunned = false
+						base := float64(ally.MaxHP)*0.18*healMult + 90
+						if hadDebuff {
+							cleansedAny = true
+							if r.heroHasPassive(hero, "pas_cleanse_haste") {
+								base += float64(ally.MaxHP) * 0.08
+							}
+						}
+						healed := r.applyHealLocked(hero, ally, int(math.Round(base)))
+						ally.ATB += atbGain
+						r.pushEventLocked(spec.Skill2Fx, hero.ActorID, ally.ActorID, spec.Skill2Name, healed, true, false, false, ally.PosX, ally.PosY)
+					}
+				}
+				if cleansedAny && r.heroHasPassive(hero, "pas_cleanse_haste") {
+					r.addResonanceLocked(10)
+				}
+				if r.WeeklyAffix.ID == "wuxing_wood" {
+					r.addResonanceLocked(6)
+				}
+			default: // char_001 乾坤葫阵: AOE + detonate >=2 vulnerability for armor-piercing crit (leaves 1 stack)
+				for _, e := range r.Enemies {
+					if e.Alive {
+						mult := 1.50
+						pierce := false
+						if e.VulnerableStacks >= 2 {
+							mult = 1.72
+							pierce = true
+							e.VulnerableStacks = 1
+						}
+						dmg, _ := r.applyHeroAttackLocked(hero, e, float64(hero.ATK)*mult*atkMult, 1.0, pierce)
+						r.pushEventLocked(spec.Skill2Fx, hero.ActorID, e.ActorID, spec.Skill2Name, dmg, false, false, true, e.PosX, e.PosY)
+					}
+				}
+			}
 		}
-		r.TeamOrbEnergy -= spec.Skill2Cost
-		hero.AnimAction = "cast"
-		r.addResonanceLocked(28)
-		switch spec.ID {
-		case "char_003": // 砚山 team shield
-			for _, ally := range r.Heroes {
-				if ally.Alive {
-					sh := int(math.Round(float64(hero.DEF)*2.1 + 180))
+
+	case "skill3":
+		if !r.consumeSkillCostLocked(hero, spec.Skill3Cost) {
+			r.executeHeroBasicLocked(hero, spec, targetID, atkMult)
+		} else {
+			hero.AnimAction = "cast"
+			r.addResonanceLocked(26)
+			switch spec.ID {
+			case "char_001": // 葫小满 玄镜破甲斩: 2.4x shield break + interrupts charging Boss
+				target := r.pickEnemyByPolicyLocked(targetID, "highest_shield_enemy")
+				if target != nil {
+					wasCharging := target.Charging
+					dmg, _ := r.applyHeroAttackLocked(hero, target, float64(hero.ATK)*1.75*atkMult, 2.4, true)
+					r.pushEventLocked(spec.Skill3Fx, hero.ActorID, target.ActorID, spec.Skill3Name, dmg, false, false, true, target.PosX, target.PosY)
+					if wasCharging && target.Alive {
+						r.interruptBossChargeLocked(hero, target)
+					}
+				}
+			case "char_002": // 桃枝 花影迷踪步: Weaken highest ATK enemy + ATB pull self & lowest ally + 1 orb refund
+				target := r.pickEnemyByPolicyLocked(targetID, "highest_atk_enemy")
+				if target != nil {
+					target.WeakenTurns = 2
+					dmg, crit := r.applyHeroAttackLocked(hero, target, float64(hero.ATK)*1.55*atkMult, 1.0, false)
+					r.addVulnerabilityLocked(target, 1)
+					r.pushEventLocked(spec.Skill3Fx, hero.ActorID, target.ActorID, spec.Skill3Name, dmg, false, false, crit, target.PosX, target.PosY)
+				}
+				hero.ATB += 220
+				if ally := r.pickLowestHPAllyLocked(); ally != nil && ally.ActorID != hero.ActorID {
+					ally.ATB += 220
+				}
+				if r.TeamOrbEnergy < MaxOrbEnergy {
+					r.TeamOrbEnergy++
+				}
+			case "char_003": // 砚山 山岳反震壁: 2-turn reflect barrier + taunt + heavy shield
+				hero.TauntTurns = 2
+				hero.ReflectTurns = 2
+				ironMult := 1.0
+				if r.heroHasPassive(hero, "pas_iron_counter") {
+					ironMult += float64(hero.GrowthStacks) * 0.12
+				}
+				sh := r.scaleShieldLocked(int(math.Round((float64(hero.DEF)*2.5 + 220) * ironMult)))
+				hero.Shield += sh
+				hero.ShieldGranted += sh
+				r.pushEventLocked(spec.Skill3Fx, hero.ActorID, hero.ActorID, spec.Skill3Name, sh, false, true, false, hero.PosX, hero.PosY)
+			case "char_004": // 铃溪 生生不息印: Revive mark + shield on lowest HP ally (saves from lethal!)
+				ally := r.pickAllyLocked(targetID)
+				if ally == nil {
+					ally = r.pickLowestHPAllyLocked()
+				}
+				if ally != nil {
+					ally.ReviveMark = true
+					sh := r.scaleShieldLocked(240)
 					ally.Shield += sh
 					hero.ShieldGranted += sh
-					r.pushEventLocked(spec.Skill2Fx, hero.ActorID, ally.ActorID, spec.Skill2Name, sh, false, true, false, ally.PosX, ally.PosY)
-				}
-			}
-		case "char_002", "char_004": // cleanse + heal/boost
-			for _, ally := range r.Heroes {
-				if ally.Alive {
-					ally.DebuffTurns = 0
-					ally.Stunned = false
-					heal := int(math.Round(float64(ally.MaxHP)*0.18*healMult + 90))
-					ally.HP += heal
-					if ally.HP > ally.MaxHP {
-						ally.HP = ally.MaxHP
-					}
-					ally.ATB += 150
-					hero.HealingDone += heal
-					r.pushEventLocked(spec.Skill2Fx, hero.ActorID, ally.ActorID, spec.Skill2Name, heal, true, false, false, ally.PosX, ally.PosY)
-				}
-			}
-		default: // char_001 AOE gourd array
-			for _, e := range r.Enemies {
-				if e.Alive {
-					dmg := r.applyDamageLocked(hero, e, float64(hero.ATK)*1.55*atkMult)
-					r.pushEventLocked(spec.Skill2Fx, hero.ActorID, e.ActorID, spec.Skill2Name, dmg, false, false, true, e.PosX, e.PosY)
+					r.pushEventLocked(spec.Skill3Fx, hero.ActorID, ally.ActorID, spec.Skill3Name, sh, false, true, false, ally.PosX, ally.PosY)
 				}
 			}
 		}
 
 	default:
 		r.executeHeroBasicLocked(hero, spec, targetID, atkMult)
+	}
+
+	// Formation 天覆阵: every 3rd team action strikes lowest-HP enemy with bonus thunder damage
+	if r.Formation.ID == "tianfu" && r.HeroTurnCounter%3 == 0 {
+		if target := r.pickEnemyByPolicyLocked("", "lowest_hp_enemy"); target != nil {
+			dmg := r.applyDamageLocked(hero, target, 95, 1.0, true)
+			r.pushEventLocked("sigil-strengthen", hero.ActorID, target.ActorID, "天覆天雷", dmg, false, false, false, target.PosX, target.PosY)
+		}
+	}
+
+	// Water week polarity rotation: swap every 2 team turns
+	if r.WeeklyAffix.ID == "wuxing_water" && r.HeroTurnCounter%2 == 0 {
+		if r.PolarityMode == "spirit_surge" {
+			r.PolarityMode = "blade_edge"
+			r.pushEventLocked("sigil-strengthen", "system", "team", "灵水易势·剑意锋芒(普攻+30%)", 0, false, false, false, 0.5, 0.35)
+		} else {
+			r.PolarityMode = "spirit_surge"
+			r.pushEventLocked("bell-water", "system", "team", "灵水易势·灵气激荡(技能耗火-1)", 0, false, false, false, 0.5, 0.35)
+		}
 	}
 }
 
@@ -868,10 +1303,160 @@ func (r *Room) executeHeroBasicLocked(hero *actorRuntime, spec SpiritSpec, targe
 		r.TeamOrbEnergy++
 	}
 	r.addResonanceLocked(14)
+	if r.PolarityMode == "blade_edge" {
+		atkMult *= 1.30
+	}
 	target := r.pickEnemyLocked(targetID)
-	if target != nil {
-		dmg := r.applyDamageLocked(hero, target, float64(hero.ATK)*1.12*atkMult)
-		r.pushEventLocked(spec.BasicFx, hero.ActorID, target.ActorID, spec.BasicName, dmg, false, false, false, target.PosX, target.PosY)
+	if target == nil {
+		return
+	}
+	dmg, crit := r.applyHeroAttackLocked(hero, target, float64(hero.ATK)*1.12*atkMult, 1.0, false)
+	r.pushEventLocked(spec.BasicFx, hero.ActorID, target.ActorID, spec.BasicName, dmg, false, false, crit, target.PosX, target.PosY)
+
+	// Spirit-specific basic flavor
+	switch spec.ID {
+	case "char_001":
+		if target.Alive && target.VulnerableStacks > 0 {
+			r.addVulnerabilityLocked(target, 1)
+			r.maybeTriggerVulnerabilityPursuitLocked(hero, target)
+		}
+	case "char_002":
+		// Splash onto lowest-HP other enemy
+		for _, e := range r.Enemies {
+			if e.Alive && e.ActorID != target.ActorID {
+				sdmg, _ := r.applyHeroAttackLocked(hero, e, float64(hero.ATK)*0.45*atkMult, 1.0, false)
+				r.pushEventLocked("peach-bloom", hero.ActorID, e.ActorID, "桃影溅射", sdmg, false, false, false, e.PosX, e.PosY)
+				break
+			}
+		}
+	case "char_003":
+		sh := r.scaleShieldLocked(int(math.Round(float64(hero.DEF) * 0.8)))
+		hero.Shield += sh
+		hero.ShieldGranted += sh
+	case "char_004":
+		if ally := r.pickLowestHPAllyLocked(); ally != nil {
+			healed := r.applyHealLocked(hero, ally, int(math.Round(float64(ally.MaxHP)*0.08)))
+			r.pushEventLocked("healing-pulse", hero.ActorID, ally.ActorID, "清铃微润", healed, true, false, false, ally.PosX, ally.PosY)
+		}
+	}
+}
+
+func (r *Room) applyHeroAttackLocked(hero, target *actorRuntime, raw float64, shieldMult float64, armorPierce bool) (int, bool) {
+	isCrit := false
+	// Growing passive: pas_break_edge (max +1 stack per turn cycle, cap 5, +5% armor pierce per stack)
+	if r.heroHasPassive(hero, "pas_break_edge") && hero.LastGrowthCycle != r.HeroTurnCounter {
+		hero.LastGrowthCycle = r.HeroTurnCounter
+		if hero.GrowthStacks < MaxGrowthStacks {
+			hero.GrowthStacks++
+		}
+	}
+	// Reactive passive: pas_breaker_wrath (+24% vs shielded or charging enemy)
+	if r.heroHasPassive(hero, "pas_breaker_wrath") && (target.Shield > 0 || target.Charging) {
+		raw *= 1.24
+		isCrit = true
+	}
+	// Curio: mirror_breaker (+35% shield break & +20% vs charging)
+	if r.BreakBonusPct > 0 {
+		shieldMult *= 1.0 + float64(r.BreakBonusPct)/100.0
+		if target.Charging {
+			raw *= 1.20
+		}
+	}
+	// Vulnerability stacks damage amplification (cross-teammate synergy!)
+	if target.VulnerableStacks > 0 {
+		perStack := 10 + r.VulnBonusPct
+		raw *= 1.0 + float64(target.VulnerableStacks*perStack)/100.0
+		if r.WeeklyAffix.ID == "wuxing_metal" {
+			raw *= 1.18
+			isCrit = true
+		}
+	}
+
+	hadShield := target.Shield > 0
+	wasCharging := target.Charging
+	dmg := r.applyDamageLocked(hero, target, raw, shieldMult, armorPierce)
+
+	// Breaking a charging Boss's shield interrupts its charge!
+	if hadShield && wasCharging && target.Alive && target.Shield == 0 {
+		r.interruptBossChargeLocked(hero, target)
+	}
+	return dmg, isCrit
+}
+
+func (r *Room) interruptBossChargeLocked(breaker, boss *actorRuntime) {
+	if !boss.Charging {
+		return
+	}
+	boss.Charging = false
+	boss.ChargeSkill = ""
+	boss.ChargeSuppressed = false
+	boss.Stunned = true
+	r.addResonanceLocked(25)
+	r.pushEventLocked("control-lock", breaker.ActorID, boss.ActorID, "蓄力打断！共鸣+25", 0, false, false, true, boss.PosX, boss.PosY)
+}
+
+func (r *Room) maybeTriggerVulnerabilityPursuitLocked(actor, target *actorRuntime) {
+	if !target.Alive || target.VulnerableStacks < 3 {
+		return
+	}
+	for _, h := range r.Heroes {
+		if !h.Alive || !r.heroHasPassive(h, "pas_pursuit_vulnerable") {
+			continue
+		}
+		if h.LastPursuitCycle == r.HeroTurnCounter {
+			continue
+		}
+		// Prefer teammate pursuit in multi-player; allow self in solo
+		if len(r.Heroes) > 1 && h.ActorID == actor.ActorID {
+			continue
+		}
+		h.LastPursuitCycle = r.HeroTurnCounter
+		dmg := r.applyDamageLocked(h, target, float64(h.ATK)*0.65, 1.0, false)
+		r.pushEventLocked("jade-slash", h.ActorID, target.ActorID, "破绽追击印", dmg, false, false, true, target.PosX, target.PosY)
+		break
+	}
+}
+
+func (r *Room) applyHealLocked(healer, ally *actorRuntime, amount int) int {
+	if amount <= 0 || !ally.Alive {
+		return 0
+	}
+	missing := ally.MaxHP - ally.HP
+	actual := amount
+	overflow := 0
+	if actual > missing {
+		overflow = actual - missing
+		actual = missing
+	}
+	ally.HP += actual
+	healer.HealingDone += actual
+
+	// Passive pas_healing_shield: convert 50% overheal into shield (once per action cycle)
+	if overflow > 0 && r.heroHasPassive(healer, "pas_healing_shield") && healer.LastHealShieldCycle != r.HeroTurnCounter {
+		healer.LastHealShieldCycle = r.HeroTurnCounter
+		sh := r.scaleShieldLocked(overflow / 2)
+		if sh > 0 {
+			ally.Shield += sh
+			healer.ShieldGranted += sh
+		}
+	}
+	return actual
+}
+
+func (r *Room) scaleShieldLocked(base int) int {
+	if r.Formation.ID == "yunchui" {
+		return int(math.Round(float64(base) * 1.14))
+	}
+	return base
+}
+
+func (r *Room) addVulnerabilityLocked(target *actorRuntime, stacks int) {
+	if target == nil || !target.Alive || stacks <= 0 {
+		return
+	}
+	target.VulnerableStacks += stacks
+	if target.VulnerableStacks > MaxVulnerableStacks {
+		target.VulnerableStacks = MaxVulnerableStacks
 	}
 }
 
@@ -879,21 +1464,19 @@ func (r *Room) executeResonanceLocked(caller *actorRuntime) {
 	r.Resonance = 0
 	caller.AnimAction = "cast"
 	atkMult := 1.0 + float64(r.AtkBonusPct)/100.0
+	if r.WeeklyAffix.ID == "wuxing_fire" {
+		atkMult *= 1.25
+	}
 	basePower := float64(caller.ATK)*2.1*atkMult + 180
 	for _, e := range r.Enemies {
 		if e.Alive {
-			dmg := r.applyDamageLocked(caller, e, basePower)
+			dmg := r.applyDamageLocked(caller, e, basePower, 1.5, true)
 			r.pushEventLocked("fx_001_summon", caller.ActorID, e.ActorID, "乾坤共鸣阵", dmg, false, false, true, e.PosX, e.PosY)
 		}
 	}
 	for _, ally := range r.Heroes {
 		if ally.Alive {
-			heal := int(math.Round(float64(ally.MaxHP) * 0.15))
-			ally.HP += heal
-			if ally.HP > ally.MaxHP {
-				ally.HP = ally.MaxHP
-			}
-			caller.HealingDone += heal
+			r.applyHealLocked(caller, ally, int(math.Round(float64(ally.MaxHP)*0.15)))
 		}
 	}
 }
@@ -903,28 +1486,165 @@ func (r *Room) executeEnemyTurnLocked(enemy *actorRuntime) {
 	if target == nil {
 		return
 	}
-	if enemy.SpeciesID == "boss_001" && r.Tick%2 == 0 {
+	enemyAtkMult := 1.0
+	if r.WeeklyAffix.ID == "wuxing_fire" {
+		enemyAtkMult *= 1.10
+	}
+	if enemy.WeakenTurns > 0 {
+		enemyAtkMult *= 0.82
+		enemy.WeakenTurns--
+	}
+
+	if enemy.SpeciesID == "boss_001" {
+		enemy.BossActionCount++
+		// Wood week challenge: Boss heals 5% HP every 3rd Boss turn
+		if r.WeeklyAffix.ID == "wuxing_wood" && enemy.BossActionCount%3 == 0 && enemy.HP < enemy.MaxHP {
+			heal := int(math.Round(float64(enemy.MaxHP) * 0.05))
+			enemy.HP += heal
+			if enemy.HP > enemy.MaxHP {
+				enemy.HP = enemy.MaxHP
+			}
+			r.pushEventLocked("healing-pulse", enemy.ActorID, enemy.ActorID, "木周·妖木回生", heal, true, false, false, enemy.PosX, enemy.PosY)
+		}
+
+		// Phase 2 of telegraphed charge: unleash 墨海倾天!
+		if enemy.Charging {
+			enemy.Charging = false
+			skillName := enemy.ChargeSkill
+			if skillName == "" {
+				skillName = "墨海倾天"
+			}
+			enemy.ChargeSkill = ""
+			powerMult := 1.32 * enemyAtkMult
+			if r.WeeklyAffix.ID == "wuxing_earth" {
+				powerMult *= 1.12
+			}
+			if enemy.ChargeSuppressed {
+				powerMult *= 0.70
+				enemy.ChargeSuppressed = false
+			}
+			enemy.AnimAction = "cast"
+			for _, h := range r.Heroes {
+				if h.Alive {
+					dmg := r.applyEnemyHitToHeroLocked(enemy, h, float64(enemy.ATK)*powerMult, true)
+					r.pushEventLocked("ink-debuff", enemy.ActorID, h.ActorID, skillName, dmg, false, false, !h.Guarding, h.PosX, h.PosY)
+				}
+			}
+			return
+		}
+
+		// Phase 1: Enter 1-turn Telegraphed Charge every 3rd Boss action (starting on action 2)
+		if enemy.BossActionCount%3 == 2 {
+			enemy.Charging = true
+			enemy.ChargeSkill = "墨海倾天"
+			enemy.ChargeSuppressed = false
+			enemy.AnimAction = "cast"
+			chargeShield := int(math.Round(float64(enemy.MaxHP) * 0.12))
+			if chargeShield < 220 {
+				chargeShield = 220
+			}
+			enemy.Shield += chargeShield
+			r.pushEventLocked("ink-debuff", enemy.ActorID, enemy.ActorID, "墨沼魁蓄力【墨海倾天】！", chargeShield, false, true, false, enemy.PosX, enemy.PosY)
+
+			// Pursuit passive pas_pursuit_break triggers against newly charging Boss!
+			for _, h := range r.Heroes {
+				if h.Alive && r.heroHasPassive(h, "pas_pursuit_break") && h.LastPursuitCycle != r.HeroTurnCounter {
+					h.LastPursuitCycle = r.HeroTurnCounter
+					dmg := r.applyDamageLocked(h, enemy, float64(h.ATK)*0.70, 1.4, false)
+					r.addVulnerabilityLocked(enemy, 1)
+					r.pushEventLocked("sigil-strengthen", h.ActorID, enemy.ActorID, "蓄力断阵印", dmg, false, false, true, enemy.PosX, enemy.PosY)
+					break
+				}
+			}
+			return
+		}
+
+		// Standard Boss ink AOE + control check
 		enemy.AnimAction = "cast"
 		for _, h := range r.Heroes {
 			if h.Alive {
-				dmg := r.applyDamageLocked(enemy, h, float64(enemy.ATK)*0.88)
+				dmg := r.applyEnemyHitToHeroLocked(enemy, h, float64(enemy.ATK)*0.86*enemyAtkMult, false)
 				h.DebuffTurns = 2
 				r.pushEventLocked("ink-debuff", enemy.ActorID, h.ActorID, "墨沼侵蚀", dmg, false, false, false, h.PosX, h.PosY)
 			}
 		}
 		if target.Alive && !target.Guarding && r.rng.Intn(100) < 25 {
-			target.Stunned = true
-			r.pushEventLocked("control-lock", enemy.ActorID, target.ActorID, "玄墨禁锢", 0, false, false, false, target.PosX, target.PosY)
+			if target.ControlImmune > 0 {
+				target.ControlImmune--
+				r.pushEventLocked("jade-shield", target.ActorID, target.ActorID, "稳心免疫禁锢", 0, false, true, false, target.PosX, target.PosY)
+			} else {
+				target.Stunned = true
+				r.pushEventLocked("control-lock", enemy.ActorID, target.ActorID, "玄墨禁锢", 0, false, false, false, target.PosX, target.PosY)
+			}
 		}
 		return
 	}
+
 	enemy.AnimAction = "attack"
-	dmg := r.applyDamageLocked(enemy, target, float64(enemy.ATK)*1.0)
+	dmg := r.applyEnemyHitToHeroLocked(enemy, target, float64(enemy.ATK)*1.0*enemyAtkMult, false)
 	r.pushEventLocked("hit-pulse", enemy.ActorID, target.ActorID, "妖煞扑击", dmg, false, false, false, target.PosX, target.PosY)
 }
 
-func (r *Room) applyDamageLocked(src, dst *actorRuntime, raw float64) int {
-	mitigation := 100.0 / (100.0 + float64(dst.DEF)*0.65)
+func (r *Room) applyEnemyHitToHeroLocked(enemy, hero *actorRuntime, raw float64, isTelegraphedBlast bool) int {
+	// Guarding against telegraphed charge blast gives 65% mitigation (vs standard 45%)
+	if isTelegraphedBlast && (hero.Guarding || hero.ReflectTurns > 0) {
+		raw *= 0.64
+	}
+	dmg := r.applyDamageLocked(enemy, hero, raw, 1.0, false)
+
+	// Growing passive pas_iron_counter: +1 stack on hit (max 1 per cycle, cap 5)
+	if hero.Alive && r.heroHasPassive(hero, "pas_iron_counter") && hero.LastGrowthCycle != r.HeroTurnCounter {
+		hero.LastGrowthCycle = r.HeroTurnCounter
+		if hero.GrowthStacks < MaxGrowthStacks {
+			hero.GrowthStacks++
+		}
+	}
+
+	// Guard / Reflect counterplay bonuses
+	if hero.Alive && (hero.Guarding || hero.ReflectTurns > 0) {
+		if hero.ReflectTurns > 0 && enemy.Alive {
+			ironMult := 1.0
+			if r.heroHasPassive(hero, "pas_iron_counter") {
+				ironMult += float64(hero.GrowthStacks) * 0.12
+			}
+			cdmg := r.applyDamageLocked(hero, enemy, float64(hero.DEF)*1.35*ironMult, 1.0, false)
+			r.addResonanceLocked(6)
+			r.pushEventLocked("inkstone-pulse", hero.ActorID, enemy.ActorID, "山岳反震", cdmg, false, false, false, enemy.PosX, enemy.PosY)
+		} else if isTelegraphedBlast && hero.Guarding && enemy.Alive {
+			cdmg := r.applyDamageLocked(hero, enemy, float64(hero.DEF)*1.45, 1.0, false)
+			r.pushEventLocked("inkstone-pulse", hero.ActorID, enemy.ActorID, "化劲反震", cdmg, false, false, true, enemy.PosX, enemy.PosY)
+		}
+
+		if r.heroHasPassive(hero, "pas_guard_resonance") && hero.LastGuardResCycle != r.HeroTurnCounter {
+			hero.LastGuardResCycle = r.HeroTurnCounter
+			if r.TeamOrbEnergy < MaxOrbEnergy {
+				r.TeamOrbEnergy++
+			}
+			r.addResonanceLocked(14)
+		}
+
+		if r.WeeklyAffix.ID == "wuxing_earth" {
+			for _, ally := range r.Heroes {
+				if ally.Alive {
+					ally.Shield += 120
+					ally.EarthEmpowered = true
+				}
+			}
+			r.pushEventLocked("jade-shield", hero.ActorID, hero.ActorID, "土周·厚土镇岳", 120, false, true, false, hero.PosX, hero.PosY)
+		}
+	}
+	return dmg
+}
+
+func (r *Room) applyDamageLocked(src, dst *actorRuntime, raw float64, shieldMult float64, armorPierce bool) int {
+	effDef := float64(dst.DEF)
+	if armorPierce {
+		effDef *= 0.65
+	}
+	if src.Side == "hero" && r.heroHasPassive(src, "pas_break_edge") && src.GrowthStacks > 0 {
+		effDef *= math.Max(0.50, 1.0-float64(src.GrowthStacks)*0.05)
+	}
+	mitigation := 100.0 / (100.0 + effDef*0.65)
 	dmg := int(math.Round(raw * mitigation))
 	if dst.Guarding {
 		dmg = int(math.Round(float64(dmg) * 0.55))
@@ -932,24 +1652,44 @@ func (r *Room) applyDamageLocked(src, dst *actorRuntime, raw float64) int {
 	if dmg < 12 {
 		dmg = 12
 	}
+
 	remaining := dmg
 	if dst.Shield > 0 {
-		if dst.Shield >= remaining {
-			dst.Shield -= remaining
+		effectiveShieldDmg := int(math.Round(float64(remaining) * shieldMult))
+		if dst.Shield >= effectiveShieldDmg {
+			dst.Shield -= effectiveShieldDmg
 			remaining = 0
 		} else {
-			remaining -= dst.Shield
+			absorbed := int(math.Round(float64(dst.Shield) / math.Max(1.0, shieldMult)))
 			dst.Shield = 0
+			remaining -= absorbed
+			if remaining < 0 {
+				remaining = 0
+			}
 		}
 	}
+
 	dst.HP -= remaining
 	if dst.HP <= 0 {
-		dst.HP = 0
-		dst.Alive = false
-		dst.AnimAction = "defeat"
-		dst.EverDowned = true
-		if dst.SpeciesID == "boss_001" {
-			r.BossDefeated = true
+		// ReviveMark (生生不息) rescues hero from lethal blow!
+		if dst.Side == "hero" && dst.ReviveMark {
+			dst.ReviveMark = false
+			reviveHP := int(math.Round(float64(dst.MaxHP) * 0.35))
+			if reviveHP < 1 {
+				reviveHP = 1
+			}
+			dst.HP = reviveHP
+			dst.Alive = true
+			dst.AnimAction = "cast"
+			r.pushEventLocked("growth-awakening", dst.ActorID, dst.ActorID, "生生不息免死", reviveHP, true, false, false, dst.PosX, dst.PosY)
+		} else {
+			dst.HP = 0
+			dst.Alive = false
+			dst.AnimAction = "defeat"
+			dst.EverDowned = true
+			if dst.SpeciesID == "boss_001" {
+				r.BossDefeated = true
+			}
 		}
 	} else {
 		dst.AnimAction = "hit"
@@ -1016,7 +1756,7 @@ func (r *Room) rollCurioOptionsLocked() []CurioSpec {
 
 func (r *Room) allAliveHeroesVotedLocked() bool {
 	for _, h := range r.Heroes {
-		if h.Alive {
+		if h.Alive && !h.IsAI {
 			if _, ok := r.CurioVotes[h.PlayerID]; !ok {
 				return false
 			}
@@ -1065,6 +1805,10 @@ func (r *Room) resolveCurioVoteLocked() {
 		r.ResonanceBonusPct += chosen.Value
 	case "shards_pct":
 		r.ShardsBonusPct += chosen.Value
+	case "break_pct":
+		r.BreakBonusPct += chosen.Value
+	case "vuln_bonus":
+		r.VulnBonusPct += chosen.Value
 	}
 	r.CurioVotes = make(map[string]string)
 	r.CurioOptions = r.CurioOptions[:0]
@@ -1100,7 +1844,7 @@ func (r *Room) finishLocked(result string) *SettlementPayload {
 			noDown = false
 		}
 		score := h.DamageDealt + h.HealingDone*2 + h.ShieldGranted*2
-		if score > bestScore {
+		if !h.IsAI && score > bestScore {
 			bestScore = score
 			mvpID = h.PlayerID
 		}
@@ -1111,7 +1855,11 @@ func (r *Room) finishLocked(result string) *SettlementPayload {
 			HealingDone:   h.HealingDone,
 			ShieldGranted: h.ShieldGranted,
 			Survived:      h.Alive,
+			IsAI:          h.IsAI,
 		})
+	}
+	if mvpID == "" && len(r.Heroes) > 0 {
+		mvpID = r.Heroes[0].PlayerID
 	}
 
 	wavesCleared := r.Wave
@@ -1129,7 +1877,7 @@ func (r *Room) finishLocked(result string) *SettlementPayload {
 		baseShards = 35 + wavesCleared*25 + r.BonusShards
 	}
 	shards := int(math.Round(float64(baseShards) * rewardMult))
-	cosmeticCoins := 20 + wavesCleared*15
+	cosmeticCoins := int(math.Round(float64(20+wavesCleared*15) * (1.0 + float64(r.WeeklyAffix.BonusCoinsPct)/100.0)))
 	passXP := 80 + wavesCleared*50
 	if result == "defeat" {
 		passXP = 50 + wavesCleared*30
@@ -1139,6 +1887,8 @@ func (r *Room) finishLocked(result string) *SettlementPayload {
 		BattleID:          r.BattleID,
 		RoomCode:          r.RoomCode,
 		RegionID:          r.Region.ID,
+		WeeklyAffixID:     r.WeeklyAffix.ID,
+		FormationID:       r.Formation.ID,
 		Result:            result,
 		WavesCleared:      wavesCleared,
 		DurationMs:        r.ElapsedMs,
@@ -1156,6 +1906,72 @@ func (r *Room) finishLocked(result string) *SettlementPayload {
 	return &payload
 }
 
+func (r *Room) heroHasPassive(h *actorRuntime, passiveID string) bool {
+	return h != nil && (h.Passive1ID == passiveID || h.Passive2ID == passiveID)
+}
+
+func (r *Room) findChargingEnemyLocked() *actorRuntime {
+	for _, e := range r.Enemies {
+		if e.Alive && e.Charging {
+			return e
+		}
+	}
+	return nil
+}
+
+func (r *Room) pickPriorityEnemyLocked() *actorRuntime {
+	if c := r.findChargingEnemyLocked(); c != nil {
+		return c
+	}
+	var best *actorRuntime
+	for _, e := range r.Enemies {
+		if !e.Alive {
+			continue
+		}
+		if best == nil || e.VulnerableStacks > best.VulnerableStacks || (e.VulnerableStacks == best.VulnerableStacks && e.HP < best.HP) {
+			best = e
+		}
+	}
+	return best
+}
+
+func (r *Room) pickEnemyByPolicyLocked(targetID, policy string) *actorRuntime {
+	if targetID != "" {
+		if explicit := r.pickEnemyLocked(targetID); explicit != nil {
+			return explicit
+		}
+	}
+	var best *actorRuntime
+	for _, e := range r.Enemies {
+		if !e.Alive {
+			continue
+		}
+		if best == nil {
+			best = e
+			continue
+		}
+		switch policy {
+		case "lowest_hp_enemy":
+			if e.HP < best.HP {
+				best = e
+			}
+		case "highest_hp_enemy":
+			if e.HP > best.HP {
+				best = e
+			}
+		case "highest_shield_enemy":
+			if (e.Charging && !best.Charging) || (e.Charging == best.Charging && e.Shield > best.Shield) {
+				best = e
+			}
+		case "highest_atk_enemy":
+			if e.ATK > best.ATK {
+				best = e
+			}
+		}
+	}
+	return best
+}
+
 func (r *Room) pickEnemyLocked(targetID string) *actorRuntime {
 	if targetID != "" {
 		for _, e := range r.Enemies {
@@ -1170,6 +1986,62 @@ func (r *Room) pickEnemyLocked(targetID string) *actorRuntime {
 		}
 	}
 	return nil
+}
+
+func (r *Room) pickAllyLocked(targetID string) *actorRuntime {
+	if targetID == "" {
+		return nil
+	}
+	for _, h := range r.Heroes {
+		if h.Alive && h.ActorID == targetID {
+			return h
+		}
+	}
+	return nil
+}
+
+func (r *Room) pickLowestHPAllyLocked() *actorRuntime {
+	var best *actorRuntime
+	bestRatio := 2.0
+	for _, h := range r.Heroes {
+		if !h.Alive {
+			continue
+		}
+		ratio := float64(h.HP) / float64(h.MaxHP)
+		if best == nil || ratio < bestRatio {
+			best = h
+			bestRatio = ratio
+		}
+	}
+	return best
+}
+
+func (r *Room) anyAllyDebuffedLocked() bool {
+	for _, h := range r.Heroes {
+		if h.Alive && (h.DebuffTurns > 0 || h.Stunned) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Room) aliveEnemyCountLocked() int {
+	n := 0
+	for _, e := range r.Enemies {
+		if e.Alive {
+			n++
+		}
+	}
+	return n
+}
+
+func (r *Room) hasAnyVulnerableEnemyLocked(minStacks int) bool {
+	for _, e := range r.Enemies {
+		if e.Alive && e.VulnerableStacks >= minStacks {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Room) pickHeroTargetLocked() *actorRuntime {
@@ -1247,10 +2119,13 @@ func (r *Room) snapshotLocked() BattleSnapshot {
 			activePlayer = h.PlayerID
 		}
 		score := h.DamageDealt + h.HealingDone*2 + h.ShieldGranted*2
-		if score > bestScore {
+		if !h.IsAI && score > bestScore {
 			bestScore = score
 			mvpID = h.PlayerID
 		}
+	}
+	if mvpID == "" && len(r.Heroes) > 0 {
+		mvpID = r.Heroes[0].PlayerID
 	}
 	for _, e := range r.Enemies {
 		actors = append(actors, e.ActorSnapshot)
@@ -1297,6 +2172,12 @@ func (r *Room) snapshotLocked() BattleSnapshot {
 		MaxResonance:      MaxResonance,
 		SynergyName:       r.SynergyName,
 		SynergyDesc:       r.SynergyDesc,
+		FormationID:       r.Formation.ID,
+		FormationName:     r.Formation.Name,
+		WeeklyAffixID:     r.WeeklyAffix.ID,
+		WeeklyAffixName:   r.WeeklyAffix.Name,
+		WeeklyAffixDesc:   r.WeeklyAffix.IncentiveDesc + " / " + r.WeeklyAffix.ChallengeDesc,
+		PolarityMode:      r.PolarityMode,
 		Affixes:           affixes,
 		SharedVisualTheme: r.SharedVisualTheme,
 		SharedVisualOwner: r.SharedVisualOwner,

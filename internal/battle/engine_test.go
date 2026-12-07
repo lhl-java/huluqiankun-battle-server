@@ -324,3 +324,208 @@ func readServerTextFrame(t *testing.T, br *bufio.Reader) []byte {
 	}
 	return payload
 }
+
+func TestExpandedSkill3VulnerabilityPursuitAndBossChargeCounter(t *testing.T) {
+	req := CreateRoomRequest{
+		RoomCode:        "777111",
+		RegionID:        "huliyun",
+		DurationMinutes: 3,
+		FormationID:     "huyi",
+		WeeklyAffixID:   "wuxing_earth",
+		Players: []RoomPlayerSeed{
+			{PlayerID: "p1", Nickname: "小满", SpiritID: "char_001", OpeningSkillID: "open_gourd_omen", Passive1ID: "pas_break_edge", Passive2ID: "pas_pursuit_vulnerable"},
+			{PlayerID: "p2", Nickname: "桃枝", SpiritID: "char_002", OpeningSkillID: "open_spring_blossom", Passive1ID: "pas_breaker_wrath", Passive2ID: "pas_pursuit_break"},
+			{PlayerID: "p3", Nickname: "砚山", SpiritID: "char_003", OpeningSkillID: "open_qingxin_barrier", Passive1ID: "pas_iron_counter", Passive2ID: "pas_guard_resonance"},
+			{PlayerID: "p4", Nickname: "铃溪", SpiritID: "char_004", OpeningSkillID: "open_mirror_copy", Passive1ID: "pas_healing_shield", Passive2ID: "pas_cleanse_haste"},
+		},
+	}
+	room, err := NewRoom("bat_skill3", req, nil)
+	if err != nil {
+		t.Fatalf("NewRoom: %v", err)
+	}
+
+	// Verify frozen weekly affix & formation
+	snap := room.Snapshot()
+	if snap.WeeklyAffixID != "wuxing_earth" || snap.FormationID != "huyi" {
+		t.Fatalf("expected frozen wuxing_earth + huyi, got %s / %s", snap.WeeklyAffixID, snap.FormationID)
+	}
+
+	// 1. Test cross-teammate Vulnerability stacking + automatic pas_pursuit_vulnerable pursuit!
+	room.mu.Lock()
+	room.TeamOrbEnergy = MaxOrbEnergy
+	target := room.Enemies[0]
+	target.HP = 5000
+	target.MaxHP = 5000
+	target.VulnerableStacks = 2
+	beforeDmg := room.Heroes[0].DamageDealt
+	// Peach (p2) uses skill1 -> pushes target to 3 stacks -> p1 with pas_pursuit_vulnerable auto-pursues!
+	room.executeHeroActionLocked(room.Heroes[1], "skill1", target.ActorID)
+	afterDmg := room.Heroes[0].DamageDealt
+	if target.VulnerableStacks < 3 {
+		t.Fatalf("expected >=3 vulnerability stacks, got %d", target.VulnerableStacks)
+	}
+	if afterDmg <= beforeDmg {
+		t.Fatalf("expected p1 pas_pursuit_vulnerable to trigger follow-up damage, before=%d after=%d", beforeDmg, afterDmg)
+	}
+
+	// 2. Test char_002 skill3 (花影迷踪步) weaken + ATB boost
+	room.TeamOrbEnergy = MaxOrbEnergy
+	room.executeHeroActionLocked(room.Heroes[1], "skill3", target.ActorID)
+	if target.WeakenTurns != 2 {
+		t.Fatalf("expected target WeakenTurns=2 after char_002 skill3, got %d", target.WeakenTurns)
+	}
+
+	// 3. Test char_003 skill3 (山岳反震壁) reflect + wuxing_earth team shield on enemy hit
+	room.TeamOrbEnergy = MaxOrbEnergy
+	tank := room.Heroes[2]
+	room.executeHeroActionLocked(tank, "skill3", "")
+	if tank.ReflectTurns != 2 || tank.TauntTurns != 2 {
+		t.Fatalf("expected ReflectTurns=2 TauntTurns=2, got %d/%d", tank.ReflectTurns, tank.TauntTurns)
+	}
+	enemyHPBefore := target.HP
+	room.applyEnemyHitToHeroLocked(target, tank, 200, false)
+	if target.HP >= enemyHPBefore {
+		t.Fatalf("expected reflect damage against attacker, hpBefore=%d hpAfter=%d", enemyHPBefore, target.HP)
+	}
+	if !room.Heroes[0].EarthEmpowered {
+		t.Fatalf("expected wuxing_earth to empower teammates when reflect/guard blocks hit")
+	}
+
+	// 4. Test char_004 skill3 (生生不息印) saving lethal hit!
+	room.TeamOrbEnergy = MaxOrbEnergy
+	healer := room.Heroes[3]
+	dps := room.Heroes[0]
+	dps.Shield = 0
+	dps.HP = 50
+	room.executeHeroActionLocked(healer, "skill3", dps.ActorID)
+	if !dps.ReviveMark {
+		t.Fatalf("expected dps to have ReviveMark after char_004 skill3")
+	}
+	dps.Shield = 0
+	room.applyDamageLocked(target, dps, 9999, 1.0, true)
+	if !dps.Alive || dps.HP <= 0 || dps.ReviveMark || dps.EverDowned {
+		t.Fatalf("ReviveMark failed to rescue hero from lethal blow: alive=%v hp=%d mark=%v downed=%v",
+			dps.Alive, dps.HP, dps.ReviveMark, dps.EverDowned)
+	}
+
+	// 5. Test Boss Telegraphed Charge + char_001 skill3 (玄镜破甲斩) interrupt!
+	boss := &actorRuntime{
+		ActorSnapshot: ActorSnapshot{
+			ActorID: "boss_test", Side: "enemy", SpeciesID: "boss_001", Name: "墨沼魁", Role: "boss",
+			HP: 4000, MaxHP: 4000, Shield: 480, Alive: true, Charging: true, ChargeSkill: "墨海倾天",
+		},
+		ATK: 160, DEF: 70, SPD: 100,
+	}
+	room.Enemies = []*actorRuntime{boss}
+	room.TeamOrbEnergy = MaxOrbEnergy
+	room.Resonance = 20
+	resBefore := room.Resonance
+	room.executeHeroActionLocked(dps, "skill3", boss.ActorID)
+	if boss.Charging || !boss.Stunned {
+		t.Fatalf("expected char_001 skill3 to interrupt Boss charge & stun: charging=%v stunned=%v", boss.Charging, boss.Stunned)
+	}
+	if room.Resonance <= resBefore+30 {
+		t.Fatalf("expected skill3 + charge interrupt resonance bonus: before=%d after=%d", resBefore, room.Resonance)
+	}
+	room.mu.Unlock()
+}
+
+func TestWeeklyWuXingDeterminismAndMutuallyExclusivePassives(t *testing.T) {
+	cst := time.FixedZone("UTC+8", 8*3600)
+	// Just before and just after Monday 05:00 boundary must advance exactly 1 WuXing element
+	beforeRollover := time.Date(2026, 1, 12, 4, 59, 59, 0, cst)
+	afterRollover := time.Date(2026, 1, 12, 5, 0, 0, 0, cst)
+	w0 := CurrentWeeklyWuXing(beforeRollover)
+	w1 := CurrentWeeklyWuXing(afterRollover)
+	if w0.ID != "wuxing_metal" || w1.ID != "wuxing_wood" {
+		t.Fatalf("expected metal -> wood at Monday 05:00 CST boundary, got %s -> %s", w0.ID, w1.ID)
+	}
+	// 5 weeks later wraps back to metal
+	w5 := CurrentWeeklyWuXing(afterRollover.Add(4 * 7 * 24 * time.Hour))
+	if w5.ID != "wuxing_metal" {
+		t.Fatalf("expected 5-week wrap back to wuxing_metal, got %s", w5.ID)
+	}
+
+	// Mutually exclusive passive validation (both in "offense" group must be separated!)
+	spec := FindSpirit("char_001")
+	_, p1, p2 := NormalizeSpiritLoadout(spec, "open_gourd_omen", "pas_break_edge", "pas_breaker_wrath")
+	spec1, _ := FindPassive(p1)
+	spec2, _ := FindPassive(p2)
+	if spec1.ExclusiveGroup == spec2.ExclusiveGroup {
+		t.Fatalf("mutually exclusive passive groups collided: %s (%s) & %s (%s)", p1, spec1.ExclusiveGroup, p2, spec2.ExclusiveGroup)
+	}
+
+	// Water week polarity rotation flips every 2 hero turns
+	room, err := NewRoom("bat_water", CreateRoomRequest{
+		RoomCode:        "555222",
+		RegionID:        "huliyun",
+		DurationMinutes: 3,
+		WeeklyAffixID:   "wuxing_water",
+		Players:         []RoomPlayerSeed{{PlayerID: "p1", SpiritID: "char_001"}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewRoom water: %v", err)
+	}
+	if room.Snapshot().PolarityMode != "spirit_surge" {
+		t.Fatalf("expected initial water polarity spirit_surge, got %q", room.Snapshot().PolarityMode)
+	}
+	room.mu.Lock()
+	room.Enemies[0].HP = 9000
+	room.Enemies[0].MaxHP = 9000
+	room.executeHeroActionLocked(room.Heroes[0], "basic", "")
+	room.executeHeroActionLocked(room.Heroes[0], "basic", "")
+	modeAfter2 := room.PolarityMode
+	room.mu.Unlock()
+	if modeAfter2 != "blade_edge" {
+		t.Fatalf("expected polarity swap to blade_edge after 2 turns, got %q", modeAfter2)
+	}
+}
+
+func TestSmartAutoAIAndAICompanionsWinBattle(t *testing.T) {
+	req := CreateRoomRequest{
+		RoomCode:        "999000",
+		RegionID:        "huliyun",
+		DurationMinutes: 3,
+		FormationID:     "tianfu",
+		WeeklyAffixID:   "wuxing_fire",
+		Players: []RoomPlayerSeed{
+			{PlayerID: "human_1", Nickname: "小满真人", SpiritID: "char_001", SpiritLevel: 4, IsAI: false},
+			{PlayerID: "ai_2", Nickname: "桃枝仙灵(AI)", SpiritID: "char_002", SpiritLevel: 4, IsAI: true},
+			{PlayerID: "ai_3", Nickname: "砚山仙灵(AI)", SpiritID: "char_003", SpiritLevel: 4, IsAI: true},
+			{PlayerID: "ai_4", Nickname: "铃溪仙灵(AI)", SpiritID: "char_004", SpiritLevel: 4, IsAI: true},
+		},
+	}
+	room, err := NewRoom("bat_auto_ai", req, nil)
+	if err != nil {
+		t.Fatalf("NewRoom: %v", err)
+	}
+	// Enable Smart Auto-Play for human_1
+	if _, _, err := room.HandleCommand("human_1", ClientCommand{Type: "toggle_auto"}); err != nil {
+		t.Fatalf("toggle_auto failed: %v", err)
+	}
+	if !room.Snapshot().Actors[0].AutoPlay {
+		t.Fatalf("expected human_1 AutoPlay=true")
+	}
+
+	var settlement *SettlementPayload
+	for step := 0; step < 900 && settlement == nil; step++ {
+		snap, s := room.Step(200)
+		if s != nil {
+			settlement = s
+			break
+		}
+		if snap.Phase == "curio_vote" && len(snap.CurioOptions) > 0 {
+			// Only human_1 needs to vote — AI companions never block curio voting!
+			_, _, _ = room.HandleCommand("human_1", ClientCommand{Type: "curio_vote", CurioID: snap.CurioOptions[0].ID})
+		}
+	}
+	if settlement == nil || settlement.Result != "victory" {
+		t.Fatalf("smart auto AI + AI companions did not win cleanly: settlement=%+v phase=%s", settlement, room.Snapshot().Phase)
+	}
+	if settlement.MvpPlayerID != "human_1" {
+		t.Fatalf("expected human player to receive MVP over AI companions, got %q", settlement.MvpPlayerID)
+	}
+	if settlement.WeeklyAffixID != "wuxing_fire" || settlement.FormationID != "tianfu" {
+		t.Fatalf("unexpected settlement metadata: %+v", *settlement)
+	}
+}

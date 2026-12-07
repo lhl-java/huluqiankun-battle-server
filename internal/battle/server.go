@@ -103,18 +103,28 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 type CatalogResponse struct {
-	Spirits []SpiritSpec `json:"spirits"`
-	Regions []RegionSpec `json:"regions"`
-	Affixes []AffixSpec  `json:"affixes"`
-	Curios  []CurioSpec  `json:"curios"`
+	Spirits       []SpiritSpec       `json:"spirits"`
+	Openings      []OpeningSkillSpec `json:"openings"`
+	Passives      []PassiveSpec      `json:"passives"`
+	Formations    []FormationSpec    `json:"formations"`
+	WeeklyAffixes []WeeklyWuXingSpec `json:"weeklyAffixes"`
+	CurrentWeekly WeeklyWuXingSpec   `json:"currentWeekly"`
+	Regions       []RegionSpec       `json:"regions"`
+	Affixes       []AffixSpec        `json:"affixes"`
+	Curios        []CurioSpec        `json:"curios"`
 }
 
 func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, CatalogResponse{
-		Spirits: SpiritCatalog,
-		Regions: RegionCatalog,
-		Affixes: AffixCatalog,
-		Curios:  CurioCatalog,
+		Spirits:       SpiritCatalog,
+		Openings:      OpeningSkillCatalog,
+		Passives:      PassiveCatalog,
+		Formations:    FormationCatalog,
+		WeeklyAffixes: WeeklyWuXingCatalog,
+		CurrentWeekly: CurrentWeeklyWuXing(time.Now()),
+		Regions:       RegionCatalog,
+		Affixes:       AffixCatalog,
+		Curios:        CurioCatalog,
 	})
 }
 
