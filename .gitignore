@@ -1,0 +1,6 @@
+*.exe
+*.log
+*.out
+coverage.txt
+.DS_Store
+Thumbs.db

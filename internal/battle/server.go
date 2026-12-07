@@ -1,0 +1,384 @@
+package battle
+
+import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/lhl-java/huluqiankun-battle-server/internal/ws"
+)
+
+type ServerConfig struct {
+	SharedSecret        string
+	PlatformCallbackURL string
+	TickInterval        time.Duration
+}
+
+type Server struct {
+	cfg     ServerConfig
+	mu      sync.RWMutex
+	rooms   map[string]*Room
+	seq     atomic.Uint64
+	httpCli *http.Client
+}
+
+func NewServer(cfg ServerConfig) *Server {
+	if cfg.SharedSecret == "" {
+		cfg.SharedSecret = "huli-dev-shared-secret"
+	}
+	if cfg.TickInterval <= 0 {
+		cfg.TickInterval = 100 * time.Millisecond
+	}
+	return &Server{
+		cfg:     cfg,
+		rooms:   make(map[string]*Room),
+		httpCli: &http.Client{Timeout: 5 * time.Second},
+	}
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", s.handleHealth)
+	mux.HandleFunc("/api/catalog", s.handleCatalog)
+	mux.HandleFunc("/internal/rooms", s.handleCreateRoom)
+	mux.HandleFunc("/internal/rooms/", s.handleRoomTicket)
+	mux.HandleFunc("/api/battles/", s.handleGetBattle)
+	mux.HandleFunc("/ws", s.handleWS)
+	return corsMiddleware(mux)
+}
+
+func corsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Platform, X-Huli-Secret")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) SignTicket(battleID, playerID string, expUnix int64) string {
+	mac := hmac.New(sha256.New, []byte(s.cfg.SharedSecret))
+	fmt.Fprintf(mac, "%s|%s|%d", battleID, playerID, expUnix)
+	sig := hex.EncodeToString(mac.Sum(nil))
+	return fmt.Sprintf("%d.%s", expUnix, sig)
+}
+
+func (s *Server) VerifyTicket(battleID, playerID, ticket string) bool {
+	parts := strings.Split(ticket, ".")
+	if len(parts) != 2 {
+		return false
+	}
+	exp, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || time.Now().Unix() > exp {
+		return false
+	}
+	expected := s.SignTicket(battleID, playerID, exp)
+	return hmac.Equal([]byte(expected), []byte(ticket))
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	s.mu.RLock()
+	activeRooms := len(s.rooms)
+	s.mu.RUnlock()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":      "ok",
+		"service":     "huluqiankun-battle-server",
+		"activeRooms": activeRooms,
+		"zeroP2W":     true,
+	})
+}
+
+type CatalogResponse struct {
+	Spirits []SpiritSpec `json:"spirits"`
+	Regions []RegionSpec `json:"regions"`
+	Affixes []AffixSpec  `json:"affixes"`
+	Curios  []CurioSpec  `json:"curios"`
+}
+
+func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, CatalogResponse{
+		Spirits: SpiritCatalog,
+		Regions: RegionCatalog,
+		Affixes: AffixCatalog,
+		Curios:  CurioCatalog,
+	})
+}
+
+type TicketGrant struct {
+	PlayerID string `json:"playerId"`
+	Ticket   string `json:"ticket"`
+}
+
+type CreateRoomResponse struct {
+	BattleID string        `json:"battleId"`
+	WsPath   string        `json:"wsPath"`
+	Tickets  []TicketGrant `json:"tickets"`
+}
+
+func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	if !s.checkInternalSecret(r) {
+		writeErr(w, http.StatusUnauthorized, "invalid internal secret")
+		return
+	}
+	var req CreateRoomRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return
+	}
+	battleID := fmt.Sprintf("bat_%d_%d", time.Now().Unix(), s.seq.Add(1))
+	room, err := NewRoom(battleID, req, s.deliverSettlement)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.mu.Lock()
+	s.rooms[battleID] = room
+	s.mu.Unlock()
+
+	go s.runRoomLoop(room)
+
+	exp := time.Now().Add(30 * time.Minute).Unix()
+	tickets := make([]TicketGrant, 0, len(req.Players))
+	for _, p := range req.Players {
+		tickets = append(tickets, TicketGrant{
+			PlayerID: p.PlayerID,
+			Ticket:   s.SignTicket(battleID, p.PlayerID, exp),
+		})
+	}
+	writeJSON(w, http.StatusCreated, CreateRoomResponse{
+		BattleID: battleID,
+		WsPath:   "/ws",
+		Tickets:  tickets,
+	})
+}
+
+type ReconnectTicketRequest struct {
+	PlayerID string `json:"playerId"`
+}
+
+type ReconnectTicketResponse struct {
+	BattleID string `json:"battleId"`
+	PlayerID string `json:"playerId"`
+	Ticket   string `json:"ticket"`
+	WsPath   string `json:"wsPath"`
+}
+
+func (s *Server) handleRoomTicket(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	if !s.checkInternalSecret(r) {
+		writeErr(w, http.StatusUnauthorized, "invalid internal secret")
+		return
+	}
+	trimmed := strings.TrimPrefix(r.URL.Path, "/internal/rooms/")
+	if !strings.HasSuffix(trimmed, "/ticket") {
+		writeErr(w, http.StatusNotFound, "not found")
+		return
+	}
+	battleID := strings.TrimSuffix(trimmed, "/ticket")
+	var req ReconnectTicketRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	room := s.getRoom(battleID)
+	if room == nil {
+		writeErr(w, http.StatusNotFound, "battle not found")
+		return
+	}
+	if !room.HasPlayer(req.PlayerID) {
+		writeErr(w, http.StatusForbidden, "player not in battle")
+		return
+	}
+	exp := time.Now().Add(30 * time.Minute).Unix()
+	writeJSON(w, http.StatusOK, ReconnectTicketResponse{
+		BattleID: battleID,
+		PlayerID: req.PlayerID,
+		Ticket:   s.SignTicket(battleID, req.PlayerID, exp),
+		WsPath:   "/ws",
+	})
+}
+
+func (s *Server) handleGetBattle(w http.ResponseWriter, r *http.Request) {
+	battleID := strings.TrimPrefix(r.URL.Path, "/api/battles/")
+	room := s.getRoom(battleID)
+	if room == nil {
+		writeErr(w, http.StatusNotFound, "battle not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, room.Snapshot())
+}
+
+func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	battleID := q.Get("battleId")
+	playerID := q.Get("playerId")
+	ticket := q.Get("ticket")
+	if battleID == "" || playerID == "" || !s.VerifyTicket(battleID, playerID, ticket) {
+		writeErr(w, http.StatusUnauthorized, "invalid battle ticket")
+		return
+	}
+	room := s.getRoom(battleID)
+	if room == nil {
+		writeErr(w, http.StatusNotFound, "battle not found")
+		return
+	}
+	conn, err := ws.Upgrade(w, r)
+	if err != nil {
+		log.Printf("ws upgrade failed: %v", err)
+		return
+	}
+	outCh := make(chan []byte, 32)
+	sessionID, ok := room.Connect(playerID, outCh)
+	if !ok {
+		_ = conn.Close()
+		return
+	}
+
+	// Immediately send initial authoritative snapshot
+	if raw, err := json.Marshal(room.Snapshot()); err == nil {
+		_ = conn.WriteText(raw)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for msg := range outCh {
+			if err := conn.WriteText(msg); err != nil {
+				return
+			}
+		}
+	}()
+
+	defer func() {
+		room.Disconnect(playerID, sessionID)
+		close(outCh)
+		_ = conn.Close()
+		<-done
+	}()
+
+	for {
+		raw, err := conn.ReadText(60 * time.Second)
+		if err != nil {
+			return
+		}
+		var cmd ClientCommand
+		if err := json.Unmarshal(raw, &cmd); err != nil {
+			continue
+		}
+		if cmd.Type == "ping" {
+			pong, _ := json.Marshal(map[string]any{
+				"type":       "pong",
+				"clientTime": cmd.ClientTime,
+				"serverTime": time.Now().UnixMilli(),
+			})
+			_ = conn.WriteText(pong)
+			continue
+		}
+		snap, settlement, cmdErr := room.HandleCommand(playerID, cmd)
+		if cmdErr != nil {
+			errMsg, _ := json.Marshal(map[string]any{
+				"type":    "error",
+				"message": cmdErr.Error(),
+			})
+			_ = conn.WriteText(errMsg)
+			continue
+		}
+		if b, err := json.Marshal(snap); err == nil {
+			room.Broadcast(b)
+		}
+		if settlement != nil {
+			go s.deliverSettlement(*settlement)
+		}
+	}
+}
+
+func (s *Server) runRoomLoop(room *Room) {
+	ticker := time.NewTicker(s.cfg.TickInterval)
+	defer ticker.Stop()
+	dtMs := s.cfg.TickInterval.Milliseconds()
+	if dtMs <= 0 {
+		dtMs = 100
+	}
+	for range ticker.C {
+		snap, settlement := room.Step(dtMs)
+		if b, err := json.Marshal(snap); err == nil {
+			room.Broadcast(b)
+		}
+		if settlement != nil {
+			go s.deliverSettlement(*settlement)
+		}
+		if snap.Phase == "finished" {
+			return
+		}
+	}
+}
+
+func (s *Server) deliverSettlement(payload SettlementPayload) {
+	if s.cfg.PlatformCallbackURL == "" {
+		return
+	}
+	url := strings.TrimRight(s.cfg.PlatformCallbackURL, "/") + "/internal/settlement"
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Huli-Secret", s.cfg.SharedSecret)
+		resp, err := s.httpCli.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				return
+			}
+		}
+		time.Sleep(time.Duration(attempt+1) * 300 * time.Millisecond)
+	}
+	log.Printf("settlement callback failed for battle %s -> %s", payload.BattleID, url)
+}
+
+func (s *Server) getRoom(battleID string) *Room {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.rooms[battleID]
+}
+
+func (s *Server) checkInternalSecret(r *http.Request) bool {
+	got := r.Header.Get("X-Huli-Secret")
+	return hmac.Equal([]byte(got), []byte(s.cfg.SharedSecret))
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
