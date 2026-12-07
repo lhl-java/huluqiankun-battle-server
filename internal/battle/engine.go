@@ -570,7 +570,7 @@ func (r *Room) Step(dtMs int64) (BattleSnapshot, *SettlementPayload) {
 			continue
 		}
 		spd := float64(h.SPD) * (1.0 + float64(r.SpdBonusPct)/100.0) * affixMult
-		h.ATB += int(math.Round(spd * 4.5 * dtSec))
+		h.ATB += int(math.Round(spd * 9.5 * dtSec))
 		if h.ATB >= ATBThreshold && (ready == nil || h.ATB > ready.ATB) {
 			ready = h
 		}
@@ -580,7 +580,7 @@ func (r *Room) Step(dtMs int64) (BattleSnapshot, *SettlementPayload) {
 			continue
 		}
 		spd := float64(e.SPD) * affixMult
-		e.ATB += int(math.Round(spd * 4.2 * dtSec))
+		e.ATB += int(math.Round(spd * 8.5 * dtSec))
 		if e.ATB >= ATBThreshold && (ready == nil || e.ATB > ready.ATB) {
 			ready = e
 		}
