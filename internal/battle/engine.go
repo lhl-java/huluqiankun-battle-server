@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	MaxPlayersPerRoom    = 4
+	MaxPlayersPerRoom    = 5
 	ATBThreshold         = 1000
 	MaxResonance         = 100
 	MaxOrbEnergy         = 8
@@ -423,9 +423,14 @@ func NewRoom(battleID string, req CreateRoomRequest, onSettle func(SettlementPay
 		r.Heroes = append(r.Heroes, hero)
 	}
 
-	if len(distinctRoles) >= 3 {
+	if len(distinctRoles) >= 4 {
+		r.SynergyName = "五行圆满阵"
+		r.SynergyDesc = "全 4 职能齐备：乾坤共鸣充能 +20%，每波全队护盾 +160"
+		r.SynergyResPct = 20
+		r.SynergyShield = 160
+	} else if len(distinctRoles) == 3 {
 		r.SynergyName = "三清同心阵"
-		r.SynergyDesc = "3+ 职能互补：乾坤共鸣充能 +15%，每波全队护盾 +120"
+		r.SynergyDesc = "3 职能互补：乾坤共鸣充能 +15%，每波全队护盾 +120"
 		r.SynergyResPct = 15
 		r.SynergyShield = 120
 	} else if len(distinctRoles) == 2 {
@@ -516,36 +521,45 @@ func (r *Room) spawnWaveLocked(wave int) {
 			r.Enemies = append(r.Enemies, e)
 		}
 		if bossCount == 1 {
-			pos := r.Region.EnemySlots[0]
-			hp := int(math.Round(650 * diff))
-			escort := &actorRuntime{
-				ActorSnapshot: ActorSnapshot{
-					ActorID:     fmt.Sprintf("mob_%d_escort", wave),
-					Side:        "enemy",
-					SpeciesID:   "mob_001",
-					Name:        "苔团护卫",
-					Role:        "mob",
-					DirectionID: "front_left_3_4",
-					AnimAction:  "idle",
-					SlotIndex:   1,
-					PosX:        pos[0],
-					PosY:        pos[1],
-					HP:          hp,
-					MaxHP:       hp,
-					Alive:       true,
-				},
-				ATK: int(math.Round(96 * r.Region.DifficultyMult)),
-				DEF: 44,
-				SPD: 92,
+			escortCount := 1
+			if len(r.Heroes) >= 5 {
+				escortCount = 2
 			}
-			if r.WeeklyAffix.ID == "wuxing_metal" {
-				escort.Shield = int(math.Round(float64(escort.MaxHP) * 0.08))
+			escortSlots := []int{0, 2}
+			for j := 0; j < escortCount; j++ {
+				pos := r.Region.EnemySlots[escortSlots[j]%len(r.Region.EnemySlots)]
+				hp := int(math.Round(650 * diff))
+				escort := &actorRuntime{
+					ActorSnapshot: ActorSnapshot{
+						ActorID:     fmt.Sprintf("mob_%d_escort_%d", wave, j+1),
+						Side:        "enemy",
+						SpeciesID:   "mob_001",
+						Name:        fmt.Sprintf("苔团护卫%d", j+1),
+						Role:        "mob",
+						DirectionID: "front_left_3_4",
+						AnimAction:  "idle",
+						SlotIndex:   j + 1,
+						PosX:        pos[0],
+						PosY:        pos[1],
+						HP:          hp,
+						MaxHP:       hp,
+						Alive:       true,
+					},
+					ATK: int(math.Round(96 * r.Region.DifficultyMult)),
+					DEF: 44,
+					SPD: 92 + j*3,
+				}
+				if r.WeeklyAffix.ID == "wuxing_metal" {
+					escort.Shield = int(math.Round(float64(escort.MaxHP) * 0.08))
+				}
+				r.Enemies = append(r.Enemies, escort)
 			}
-			r.Enemies = append(r.Enemies, escort)
 		}
 	} else {
 		mobCount := 2
-		if len(r.Heroes) >= 3 || wave >= 2 {
+		if len(r.Heroes) >= 5 {
+			mobCount = 4
+		} else if len(r.Heroes) >= 3 || wave >= 2 {
 			mobCount = 3
 		}
 		for i := 0; i < mobCount; i++ {

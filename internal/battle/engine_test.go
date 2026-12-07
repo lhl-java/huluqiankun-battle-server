@@ -529,3 +529,56 @@ func TestSmartAutoAIAndAICompanionsWinBattle(t *testing.T) {
 		t.Fatalf("unexpected settlement metadata: %+v", *settlement)
 	}
 }
+
+func TestFivePlayerFlexiblePartyFormationAndNonOverlappingSlots(t *testing.T) {
+	req5 := CreateRoomRequest{
+		RoomCode:        "555555",
+		RegionID:        "huliyun",
+		DurationMinutes: 3,
+		FormationID:     "tianfu",
+		Players: []RoomPlayerSeed{
+			{PlayerID: "p1", Nickname: "小满甲", SpiritID: "char_001", SpiritLevel: 4},
+			{PlayerID: "p2", Nickname: "桃枝乙", SpiritID: "char_002", SpiritLevel: 4},
+			{PlayerID: "p3", Nickname: "砚山丙", SpiritID: "char_003", SpiritLevel: 4},
+			{PlayerID: "p4", Nickname: "铃溪丁", SpiritID: "char_004", SpiritLevel: 4},
+			{PlayerID: "p5", Nickname: "小满戊", SpiritID: "char_001", SpiritLevel: 4, IsAI: true},
+		},
+	}
+	room, err := NewRoom("bat_5p", req5, nil)
+	if err != nil {
+		t.Fatalf("5-player NewRoom failed: %v", err)
+	}
+	snap := room.Snapshot()
+	if snap.SynergyName != "五行圆满阵" {
+		t.Fatalf("expected 4-role synergy 五行圆满阵 for balanced 5p party, got %q", snap.SynergyName)
+	}
+	heroCoords := make(map[[2]float64]bool)
+	enemyCoords := make(map[[2]float64]bool)
+	heroCount, enemyCount := 0, 0
+	for _, a := range snap.Actors {
+		pt := [2]float64{a.PosX, a.PosY}
+		if a.Side == "hero" {
+			heroCount++
+			if heroCoords[pt] {
+				t.Fatalf("overlapping hero slot coordinate %v in 5-player battle", pt)
+			}
+			heroCoords[pt] = true
+		} else {
+			enemyCount++
+			if enemyCoords[pt] {
+				t.Fatalf("overlapping enemy slot coordinate %v in 5-player battle", pt)
+			}
+			enemyCoords[pt] = true
+		}
+	}
+	if heroCount != 5 || enemyCount != 4 {
+		t.Fatalf("expected 5 heroes and 4 wave-1 mobs, got heroes=%d enemies=%d", heroCount, enemyCount)
+	}
+
+	// 6th player MUST be rejected
+	req6 := req5
+	req6.Players = append(req6.Players, RoomPlayerSeed{PlayerID: "p6", SpiritID: "char_002"})
+	if _, err := NewRoom("bat_6p", req6, nil); err == nil {
+		t.Fatalf("expected error for 6 players exceeding MaxPlayersPerRoom=5")
+	}
+}
