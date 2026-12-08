@@ -33,22 +33,26 @@ type CreateRoomRequest struct {
 	Affixes           []string         `json:"affixes"`
 	FormationID       string           `json:"formationId"`
 	WeeklyAffixID     string           `json:"weeklyAffixId"` // Frozen at room creation; defaults to CurrentWeeklyWuXing(now)
+	VowMask           int              `json:"vowMask"`       // 0..15 optional Trial Vows (0 P2W)
+	ChallengeCardID   string           `json:"challengeCardId"`
 	SharedVisualTheme string           `json:"sharedVisualTheme"`
 	SharedVisualOwner string           `json:"sharedVisualOwner"`
 	Players           []RoomPlayerSeed `json:"players"`
 }
 
 type RoomPlayerSeed struct {
-	PlayerID       string `json:"playerId"`
-	Nickname       string `json:"nickname"`
-	SpiritID       string `json:"spiritId"`
-	SpiritLevel    int    `json:"spiritLevel"`
-	OpeningSkillID string `json:"openingSkillId"`
-	Passive1ID     string `json:"passive1Id"`
-	Passive2ID     string `json:"passive2Id"`
-	EquippedSkinID string `json:"equippedSkinId"`
-	EmotePackID    string `json:"emotePackId"`
-	IsAI           bool   `json:"isAi"`
+	PlayerID         string `json:"playerId"`
+	Nickname         string `json:"nickname"`
+	SpiritID         string `json:"spiritId"`
+	SpiritLevel      int    `json:"spiritLevel"`
+	OpeningSkillID   string `json:"openingSkillId"`
+	Passive1ID       string `json:"passive1Id"`
+	Passive2ID       string `json:"passive2Id"`
+	EquippedSkinID   string `json:"equippedSkinId"`
+	FormationSigilID string `json:"formationSigilId"`
+	EmotePackID      string `json:"emotePackId"`
+	AdFreeOwned      bool   `json:"adFreeOwned"`
+	IsAI             bool   `json:"isAi"`
 }
 
 type ActorSnapshot struct {
@@ -61,6 +65,7 @@ type ActorSnapshot struct {
 	DirectionID      string  `json:"directionId"`
 	AnimAction       string  `json:"animAction"`
 	EquippedSkinID   string  `json:"equippedSkinId"`
+	FormationSigilID string  `json:"formationSigilId"`
 	OpeningSkillID   string  `json:"openingSkillId"`
 	Passive1ID       string  `json:"passive1Id"`
 	Passive2ID       string  `json:"passive2Id"`
@@ -152,6 +157,11 @@ type BattleSnapshot struct {
 	WeeklyAffixName   string             `json:"weeklyAffixName"`
 	WeeklyAffixDesc   string             `json:"weeklyAffixDesc"`
 	PolarityMode      string             `json:"polarityMode"` // "", spirit_surge, blade_edge
+	VowMask           int                `json:"vowMask"`
+	VowNames          []string           `json:"vowNames"`
+	ChallengeCardID   string             `json:"challengeCardId"`
+	HeroTurnCount     int                `json:"heroTurnCount"`
+	AdRerollUsed      bool               `json:"adRerollUsed"`
 	Affixes           []string           `json:"affixes"`
 	SharedVisualTheme string             `json:"sharedVisualTheme"`
 	SharedVisualOwner string             `json:"sharedVisualOwner"`
@@ -184,6 +194,10 @@ type SettlementPayload struct {
 	RegionID          string             `json:"regionId"`
 	WeeklyAffixID     string             `json:"weeklyAffixId"`
 	FormationID       string             `json:"formationId"`
+	VowMask           int                `json:"vowMask"`
+	VowCount          int                `json:"vowCount"`
+	ChallengeCardID   string             `json:"challengeCardId"`
+	TotalHeroTurns    int                `json:"totalHeroTurns"`
 	Result            string             `json:"result"`
 	WavesCleared      int                `json:"wavesCleared"`
 	DurationMs        int64              `json:"durationMs"`
@@ -200,12 +214,14 @@ type SettlementPayload struct {
 }
 
 type ClientCommand struct {
-	Type       string `json:"type"`   // action, resonance, curio_vote, curio_reroll, curio_skip, quick_signal, extract, toggle_auto, ping
-	Action     string `json:"action"` // basic, skill1, skill2, skill3, guard
-	TargetID   string `json:"targetId"`
-	CurioID    string `json:"curioId"`
-	SignalCode string `json:"signalCode"`
-	ClientTime int64  `json:"clientTime"`
+	Type           string `json:"type"`   // action, resonance, curio_vote, curio_reroll, curio_reroll_ad, curio_skip, quick_signal, extract, toggle_auto, ping
+	Action         string `json:"action"` // basic, skill1, skill2, skill3, guard
+	TargetID       string `json:"targetId"`
+	CurioID        string `json:"curioId"`
+	SignalCode     string `json:"signalCode"`
+	VoluntaryOptIn bool   `json:"voluntaryOptIn"`
+	AdCompleted    bool   `json:"adCompleted"`
+	ClientTime     int64  `json:"clientTime"`
 }
 
 type actorRuntime struct {
@@ -215,6 +231,7 @@ type actorRuntime struct {
 	SPD                 int
 	SessionID           uint64
 	EmotePackID         string
+	AdFreeOwned         bool
 	LastSignalMs        int64
 	EverDowned          bool
 	TauntTurns          int
@@ -236,6 +253,9 @@ type Room struct {
 	Region            RegionSpec
 	Formation         FormationSpec
 	WeeklyAffix       WeeklyWuXingSpec
+	VowMask           int
+	ChallengeCardID   string
+	AdRerollUsed      bool
 	DurationMinutes   int
 	Affixes           []string
 	SharedVisualTheme string
@@ -309,6 +329,10 @@ func NewRoom(battleID string, req CreateRoomRequest, onSettle func(SettlementPay
 		weekly = CurrentWeeklyWuXing(time.Now())
 	}
 
+	if req.VowMask < 0 || req.VowMask > MaxVowMask {
+		return nil, fmt.Errorf("invalid vowMask %d (must be 0..%d)", req.VowMask, MaxVowMask)
+	}
+
 	affixes := make([]string, 0, len(req.Affixes))
 	for _, a := range req.Affixes {
 		if a == "swift_tide" || a == "twin_boss" || a == "endless" {
@@ -329,6 +353,8 @@ func NewRoom(battleID string, req CreateRoomRequest, onSettle func(SettlementPay
 		Region:            region,
 		Formation:         formation,
 		WeeklyAffix:       weekly,
+		VowMask:           req.VowMask,
+		ChallengeCardID:   req.ChallengeCardID,
 		DurationMinutes:   duration,
 		Affixes:           affixes,
 		SharedVisualTheme: req.SharedVisualTheme,
@@ -396,10 +422,11 @@ func NewRoom(battleID string, req CreateRoomRequest, onSettle func(SettlementPay
 				SpeciesID:      spec.ID,
 				Name:           p.Nickname,
 				Role:           spec.Role,
-				DirectionID:    "front_right_3_4",
-				AnimAction:     "idle",
-				EquippedSkinID: p.EquippedSkinID,
-				OpeningSkillID: openingID,
+				DirectionID:      "front_right_3_4",
+				AnimAction:       "idle",
+				EquippedSkinID:   p.EquippedSkinID,
+				FormationSigilID: p.FormationSigilID,
+				OpeningSkillID:   openingID,
 				Passive1ID:     passive1ID,
 				Passive2ID:     passive2ID,
 				SlotIndex:      i,
@@ -416,6 +443,7 @@ func NewRoom(battleID string, req CreateRoomRequest, onSettle func(SettlementPay
 			DEF:         int(math.Round(float64(spec.DEF) * defScale)),
 			SPD:         spec.SPD,
 			EmotePackID: p.EmotePackID,
+			AdFreeOwned: p.AdFreeOwned,
 		}
 		if hero.Name == "" {
 			hero.Name = spec.Name
@@ -516,7 +544,10 @@ func (r *Room) spawnWaveLocked(wave int) {
 				SPD: 100,
 			}
 			if r.WeeklyAffix.ID == "wuxing_metal" {
-				e.Shield = int(math.Round(float64(e.MaxHP) * 0.08))
+				e.Shield += int(math.Round(float64(e.MaxHP) * 0.08))
+			}
+			if r.VowMask&4 != 0 { // vow_iron_boss: +20% opening shield
+				e.Shield += int(math.Round(float64(e.MaxHP) * 0.20))
 			}
 			r.Enemies = append(r.Enemies, e)
 		}
@@ -744,6 +775,9 @@ func (r *Room) Step(dtMs int64) (BattleSnapshot, *SettlementPayload) {
 	if r.WeeklyAffix.ID == "wuxing_water" {
 		enemySpeedMult *= 1.08
 	}
+	if r.VowMask&8 != 0 { // vow_tight_pace: enemies gain +15% ATB speed
+		enemySpeedMult *= 1.15
+	}
 	dtSec := float64(dtMs) / 1000.0
 	var ready *actorRuntime
 	for _, h := range r.Heroes {
@@ -833,6 +867,9 @@ func (r *Room) HandleCommand(playerID string, cmd ClientCommand) (BattleSnapshot
 		if r.Phase != "active" {
 			return r.snapshotLocked(), nil, fmt.Errorf("cannot trigger resonance in phase %s", r.Phase)
 		}
+		if r.VowMask&2 != 0 { // vow_no_resonance
+			return r.snapshotLocked(), nil, fmt.Errorf("vow_no_resonance disables team resonance")
+		}
 		if r.Resonance < MaxResonance {
 			return r.snapshotLocked(), nil, fmt.Errorf("resonance not full (%d/%d)", r.Resonance, MaxResonance)
 		}
@@ -871,6 +908,31 @@ func (r *Room) HandleCommand(playerID string, cmd ClientCommand) (BattleSnapshot
 		r.CurioVotes = make(map[string]string)
 		r.CurioOptions = r.rollCurioOptionsLocked()
 		r.CurioTimerMs = CurioVoteTimeoutMs
+		return r.snapshotLocked(), nil, nil
+
+	case "curio_reroll_ad":
+		// Voluntary on-demand 1x/battle bonus curio reroll (skipped instantly if player owns Permanent Ad-Free Card)
+		if r.Phase != "curio_vote" {
+			return r.snapshotLocked(), nil, fmt.Errorf("not in curio_vote phase")
+		}
+		if r.AdRerollUsed {
+			return r.snapshotLocked(), nil, fmt.Errorf("bonus ad curio reroll already used this battle")
+		}
+		if !cmd.VoluntaryOptIn {
+			return r.snapshotLocked(), nil, fmt.Errorf("forced ads forbidden: voluntaryOptIn required")
+		}
+		if !hero.AdFreeOwned && !cmd.AdCompleted {
+			return r.snapshotLocked(), nil, fmt.Errorf("complete voluntary rewarded ad or own Permanent Ad-Free Card")
+		}
+		r.AdRerollUsed = true
+		r.CurioVotes = make(map[string]string)
+		r.CurioOptions = r.rollCurioOptionsLocked()
+		r.CurioTimerMs = CurioVoteTimeoutMs
+		label := "自愿激励奇遇重随"
+		if hero.AdFreeOwned {
+			label = "免广告特权卡直跳·奇遇重随"
+		}
+		r.pushEventLocked("reward-spark", hero.ActorID, "team", label, 0, false, false, false, 0.5, 0.5)
 		return r.snapshotLocked(), nil, nil
 
 	case "curio_skip":
@@ -1435,6 +1497,9 @@ func (r *Room) applyHealLocked(healer, ally *actorRuntime, amount int) int {
 	if amount <= 0 || !ally.Alive {
 		return 0
 	}
+	if r.VowMask&1 != 0 { // vow_no_heal: disable skill healing (shields & revive mark still work!)
+		return 0
+	}
 	missing := ally.MaxHP - ally.HP
 	actual := amount
 	overflow := 0
@@ -1547,8 +1612,14 @@ func (r *Room) executeEnemyTurnLocked(enemy *actorRuntime) {
 			return
 		}
 
-		// Phase 1: Enter 1-turn Telegraphed Charge every 3rd Boss action (starting on action 2)
-		if enemy.BossActionCount%3 == 2 {
+		// Phase 1: Enter 1-turn Telegraphed Charge (every 2nd turn under vow_iron_boss, else every 3rd turn)
+		chargeInterval := 3
+		chargeMod := 2
+		if r.VowMask&4 != 0 {
+			chargeInterval = 2
+			chargeMod = 0
+		}
+		if enemy.BossActionCount%chargeInterval == chargeMod {
 			enemy.Charging = true
 			enemy.ChargeSkill = "墨海倾天"
 			enemy.ChargeSuppressed = false
@@ -1903,6 +1974,10 @@ func (r *Room) finishLocked(result string) *SettlementPayload {
 		RegionID:          r.Region.ID,
 		WeeklyAffixID:     r.WeeklyAffix.ID,
 		FormationID:       r.Formation.ID,
+		VowMask:           r.VowMask,
+		VowCount:          VowCountForMask(r.VowMask),
+		ChallengeCardID:   r.ChallengeCardID,
+		TotalHeroTurns:    r.HeroTurnCounter,
 		Result:            result,
 		WavesCleared:      wavesCleared,
 		DurationMs:        r.ElapsedMs,
@@ -2192,6 +2267,11 @@ func (r *Room) snapshotLocked() BattleSnapshot {
 		WeeklyAffixName:   r.WeeklyAffix.Name,
 		WeeklyAffixDesc:   r.WeeklyAffix.IncentiveDesc + " / " + r.WeeklyAffix.ChallengeDesc,
 		PolarityMode:      r.PolarityMode,
+		VowMask:           r.VowMask,
+		VowNames:          VowNamesForMask(r.VowMask),
+		ChallengeCardID:   r.ChallengeCardID,
+		HeroTurnCount:     r.HeroTurnCounter,
+		AdRerollUsed:      r.AdRerollUsed,
 		Affixes:           affixes,
 		SharedVisualTheme: r.SharedVisualTheme,
 		SharedVisualOwner: r.SharedVisualOwner,

@@ -107,6 +107,7 @@ type CatalogResponse struct {
 	Openings      []OpeningSkillSpec `json:"openings"`
 	Passives      []PassiveSpec      `json:"passives"`
 	Formations    []FormationSpec    `json:"formations"`
+	Vows          []VowSpec          `json:"vows"`
 	WeeklyAffixes []WeeklyWuXingSpec `json:"weeklyAffixes"`
 	CurrentWeekly WeeklyWuXingSpec   `json:"currentWeekly"`
 	Regions       []RegionSpec       `json:"regions"`
@@ -120,6 +121,7 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 		Openings:      OpeningSkillCatalog,
 		Passives:      PassiveCatalog,
 		Formations:    FormationCatalog,
+		Vows:          VowCatalog,
 		WeeklyAffixes: WeeklyWuXingCatalog,
 		CurrentWeekly: CurrentWeeklyWuXing(time.Now()),
 		Regions:       RegionCatalog,

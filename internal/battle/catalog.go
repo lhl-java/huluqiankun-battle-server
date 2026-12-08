@@ -333,6 +333,45 @@ var AffixCatalog = []AffixSpec{
 	{ID: "endless", Name: "无尽试炼", Description: "通关 3 波后可继续无尽挑战，随时撤离保留全部收益", RewardPct: 20},
 }
 
+// VowSpec defines one optional zero-P2W Trial Vow challenge bitmask (borrowed from xuanming trial-journal-v3).
+type VowSpec struct {
+	Bit         int    `json:"bit"`
+	Mask        int    `json:"mask"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	CombatBonus int    `json:"combatBonus"` // Always 0: pure strategic challenge
+}
+
+const MaxVowMask = 0x0F
+
+var VowCatalog = []VowSpec{
+	{Bit: 0, Mask: 1, ID: "vow_no_heal", Name: "断泉硬抗", Description: "禁用友方技能治疗（护盾与免死印不受影响，倒逼护盾/破盾打断构筑）"},
+	{Bit: 1, Mask: 2, ID: "vow_no_resonance", Name: "绝鸣孤勇", Description: "禁用全队乾坤共鸣，纯靠仙灵技能连携破阵"},
+	{Bit: 2, Mask: 4, ID: "vow_iron_boss", Name: "玄甲魁首", Description: "首领墨沼魁开场额外获得 20% 护盾且更频繁蓄力"},
+	{Bit: 3, Mask: 8, ID: "vow_tight_pace", Name: "疾风限刻", Description: "敌方行动条推进 +15%，拒绝拖延磨血"},
+}
+
+func VowNamesForMask(mask int) []string {
+	out := make([]string, 0, 4)
+	for _, v := range VowCatalog {
+		if mask&v.Mask != 0 {
+			out = append(out, v.Name)
+		}
+	}
+	return out
+}
+
+func VowCountForMask(mask int) int {
+	n := 0
+	for _, v := range VowCatalog {
+		if mask&v.Mask != 0 {
+			n++
+		}
+	}
+	return n
+}
+
 func FindSpirit(id string) SpiritSpec {
 	for _, s := range SpiritCatalog {
 		if s.ID == id {

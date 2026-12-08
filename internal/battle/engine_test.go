@@ -582,3 +582,68 @@ func TestFivePlayerFlexiblePartyFormationAndNonOverlappingSlots(t *testing.T) {
 		t.Fatalf("expected error for 6 players exceeding MaxPlayersPerRoom=5")
 	}
 }
+
+func TestTrialVowsAndVoluntaryAdCurioReroll(t *testing.T) {
+	// Invalid vowMask rejected fail-closed
+	if _, err := NewRoom("bat_badvow", CreateRoomRequest{
+		RoomCode: "111222", RegionID: "huliyun", VowMask: 99,
+		Players: []RoomPlayerSeed{{PlayerID: "p1", SpiritID: "char_004"}},
+	}, nil); err == nil {
+		t.Fatalf("expected invalid vowMask error")
+	}
+
+	// Valid Vows: vow_no_heal (1) | vow_no_resonance (2) | vow_iron_boss (4) | vow_tight_pace (8) = 15
+	room, err := NewRoom("bat_vow", CreateRoomRequest{
+		RoomCode: "333444", RegionID: "huliyun", DurationMinutes: 3, VowMask: 15, ChallengeCardID: "TJC_test",
+		Players: []RoomPlayerSeed{
+			{PlayerID: "p1", Nickname: "免广道友", SpiritID: "char_004", AdFreeOwned: true},
+			{PlayerID: "p2", Nickname: "普通道友", SpiritID: "char_001", AdFreeOwned: false},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewRoom vow: %v", err)
+	}
+	snap := room.Snapshot()
+	if snap.VowMask != 15 || len(snap.VowNames) != 4 || snap.ChallengeCardID != "TJC_test" {
+		t.Fatalf("unexpected vow snapshot: mask=%d names=%v card=%q", snap.VowMask, snap.VowNames, snap.ChallengeCardID)
+	}
+
+	// 1. vow_no_resonance blocks team resonance even at 100/100
+	room.mu.Lock()
+	room.Resonance = MaxResonance
+	room.mu.Unlock()
+	if _, _, err := room.HandleCommand("p1", ClientCommand{Type: "resonance"}); err == nil {
+		t.Fatalf("expected vow_no_resonance to reject resonance")
+	}
+
+	// 2. vow_no_heal blocks skill healing (while shields still work!)
+	room.mu.Lock()
+	room.Heroes[0].HP = 400
+	room.TeamOrbEnergy = MaxOrbEnergy
+	room.executeHeroActionLocked(room.Heroes[0], "skill1", "")
+	hpAfterHeal := room.Heroes[0].HP
+	room.mu.Unlock()
+	if hpAfterHeal != 400 {
+		t.Fatalf("expected vow_no_heal to block skill1 heal, hp=%d", hpAfterHeal)
+	}
+
+	// 3. Voluntary ad curio reroll (1x/battle): forced ad rejected, non-ad-free incomplete rejected, ad-free card skips instantly!
+	room.mu.Lock()
+	room.Phase = "curio_vote"
+	room.RerollsLeft = 0
+	room.CurioOptions = room.rollCurioOptionsLocked()
+	room.mu.Unlock()
+
+	if _, _, err := room.HandleCommand("p2", ClientCommand{Type: "curio_reroll_ad", VoluntaryOptIn: false, AdCompleted: true}); err == nil {
+		t.Fatalf("forced ad reroll must be rejected")
+	}
+	if _, _, err := room.HandleCommand("p2", ClientCommand{Type: "curio_reroll_ad", VoluntaryOptIn: true, AdCompleted: false}); err == nil {
+		t.Fatalf("incomplete ad without ad-free card must be rejected")
+	}
+	if _, _, err := room.HandleCommand("p1", ClientCommand{Type: "curio_reroll_ad", VoluntaryOptIn: true, AdCompleted: false}); err != nil {
+		t.Fatalf("ad-free card holder should skip ad reroll immediately: %v", err)
+	}
+	if _, _, err := room.HandleCommand("p1", ClientCommand{Type: "curio_reroll_ad", VoluntaryOptIn: true, AdCompleted: true}); err == nil {
+		t.Fatalf("second ad reroll in same battle must be rejected (max 1/battle)")
+	}
+}
