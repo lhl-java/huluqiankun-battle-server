@@ -113,6 +113,7 @@ type CatalogResponse struct {
 	Regions       []RegionSpec       `json:"regions"`
 	Affixes       []AffixSpec        `json:"affixes"`
 	Curios        []CurioSpec        `json:"curios"`
+	CurioSchools  []CurioSchoolSpec  `json:"curioSchools"`
 }
 
 func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
@@ -127,6 +128,7 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 		Regions:       RegionCatalog,
 		Affixes:       AffixCatalog,
 		Curios:        CurioCatalog,
+		CurioSchools:  CurioSchoolCatalog,
 	})
 }
 

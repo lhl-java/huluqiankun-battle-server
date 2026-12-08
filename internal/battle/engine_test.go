@@ -647,3 +647,136 @@ func TestTrialVowsAndVoluntaryAdCurioReroll(t *testing.T) {
 		t.Fatalf("second ad reroll in same battle must be rejected (max 1/battle)")
 	}
 }
+
+func TestV4SynergisticCuriosSchoolResonanceTurnRewindAndAIStances(t *testing.T) {
+	room, err := NewRoom("bat_v4_synergy", CreateRoomRequest{
+		RoomCode:        "444888",
+		RegionID:        "huliyun",
+		DurationMinutes: 3,
+		Players: []RoomPlayerSeed{
+			{PlayerID: "p1", Nickname: "小满", SpiritID: "char_001", AdFreeOwned: true, DamageSkinID: "vfx_dmg_gold_jade"},
+			{PlayerID: "p2", Nickname: "砚山(AI)", SpiritID: "char_003", IsAI: true, AIStance: "defensive"},
+			{PlayerID: "p3", Nickname: "铃溪(AI)", SpiritID: "char_004", IsAI: true, AIStance: "defensive"},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewRoom v4: %v", err)
+	}
+
+	// Verify AIStance & DamageSkinID propagated to snapshot with 0 combat bonus
+	snap0 := room.Snapshot()
+	if snap0.VisualCombatBonus != 0 || snap0.Actors[0].DamageSkinID != "vfx_dmg_gold_jade" || snap0.Actors[1].AIStance != "defensive" {
+		t.Fatalf("expected DamageSkinID and defensive AIStance propagated, got %+v", snap0.Actors)
+	}
+
+	room.mu.Lock()
+	// 1. Equip >=2 curios of bastion_counter (curio_shield_blade + curio_guard_counter_burst) + sword_break (curio_break_tide + curio_vuln_detonate) + curio_revive_resonance
+	for _, cid := range []string{"curio_shield_blade", "curio_guard_counter_burst", "curio_break_tide", "curio_vuln_detonate", "curio_revive_resonance"} {
+		c, ok := FindCurio(cid)
+		if !ok {
+			t.Fatalf("missing V4 curio %s", cid)
+		}
+		room.ActiveCurios = append(room.ActiveCurios, c)
+	}
+	schools := room.activeCurioSchoolsLocked()
+	if len(schools) < 2 {
+		t.Fatalf("expected >=2 active curio schools, got %v", schools)
+	}
+
+	// 2. curio_shield_blade: Tank shields DPS -> DPS automatically fires free jade sword follow-up!
+	enemy := room.Enemies[0]
+	enemy.HP = 4000
+	enemy.MaxHP = 4000
+	enemy.Shield = 120
+	dps := room.Heroes[0]
+	tank := room.Heroes[1]
+	dpsDmgBefore := dps.DamageDealt
+	room.TeamOrbEnergy = MaxOrbEnergy
+	room.executeHeroActionLocked(tank, "skill2", "")
+	if dps.DamageDealt <= dpsDmgBefore {
+		t.Fatalf("curio_shield_blade failed to fire DPS follow-up on teammate shield: before=%d after=%d", dpsDmgBefore, dps.DamageDealt)
+	}
+
+	// 3. curio_break_tide: Breaking enemy shield refills +3 orbs & pulls team ATB +250!
+	enemy.Shield = 50
+	room.TeamOrbEnergy = 3
+	dpsATBBefore := dps.ATB
+	room.executeHeroActionLocked(dps, "skill3", enemy.ActorID)
+	if room.TeamOrbEnergy < 3 || dps.ATB < dpsATBBefore+250 {
+		t.Fatalf("curio_break_tide did not trigger on shield break: orbs=%d atbBefore=%d atbAfter=%d", room.TeamOrbEnergy, dpsATBBefore, dps.ATB)
+	}
+
+	// 4. curio_vuln_detonate: Hitting 5 Vulnerability stacks auto-detonates & drops to 2 stacks + +18 resonance
+	enemy.HP = 3000
+	enemy.MaxHP = 3000
+	enemy.VulnerableStacks = 4
+	resBefore := room.Resonance
+	room.addVulnerabilityLocked(enemy, 1)
+	if enemy.VulnerableStacks != 2 || enemy.HP >= 3000 || room.Resonance <= resBefore {
+		t.Fatalf("curio_vuln_detonate did not trigger at 5 stacks: stacks=%d hp=%d resBefore=%d resAfter=%d",
+			enemy.VulnerableStacks, enemy.HP, resBefore, room.Resonance)
+	}
+
+	// 5. curio_revive_resonance: Lethal hit triggering ReviveMark fills Resonance to 100 & grants +260 team shield!
+	dps.ReviveMark = true
+	dps.Shield = 0
+	dps.HP = 10
+	room.Resonance = 10
+	room.applyDamageLocked(enemy, dps, 9999, 1.0, true)
+	if !dps.Alive || room.Resonance != MaxResonance || tank.Shield < 260 {
+		t.Fatalf("curio_revive_resonance did not fill resonance & team shield: alive=%v res=%d tankShield=%d", dps.Alive, room.Resonance, tank.Shield)
+	}
+
+	// 6. Defensive AI stance for healer triggers heal at <82% HP (higher than default 65%)
+	dps.HP = int(float64(dps.MaxHP) * 0.75)
+	room.TeamOrbEnergy = MaxOrbEnergy
+	act, _ := room.chooseSmartAutoActionLocked(room.Heroes[2])
+	if act != "skill1" {
+		t.Fatalf("expected defensive healer AI to cast skill1 heal at 75%% HP, got %q", act)
+	}
+	room.mu.Unlock()
+
+	// 7. Turn rewind ("乾坤倒转"): capture before human turn -> execute -> rewind restores HP/orbs & rejects 2nd rewind!
+	room.mu.Lock()
+	room.RewindUsed = false
+	room.TeamOrbEnergy = 6
+	enemy.HP = 2500
+	room.ActiveActorID = dps.ActorID
+	room.mu.Unlock()
+
+	if _, _, err := room.HandleCommand("p1", ClientCommand{Type: "action", Action: "skill1", TargetID: enemy.ActorID}); err != nil {
+		t.Fatalf("human action before rewind failed: %v", err)
+	}
+	snapAfterAct := room.Snapshot()
+	if !snapAfterAct.CanRewind || snapAfterAct.TeamOrbEnergy >= 6 {
+		t.Fatalf("expected CanRewind=true and orbs spent after human action: canRewind=%v orbs=%d", snapAfterAct.CanRewind, snapAfterAct.TeamOrbEnergy)
+	}
+	// Forced ad rewind must fail
+	if _, _, err := room.HandleCommand("p1", ClientCommand{Type: "rewind_turn", VoluntaryOptIn: false, AdCompleted: true}); err == nil {
+		t.Fatalf("forced ad rewind must be rejected")
+	}
+	// Ad-free holder skips ad instantly and restores enemy HP=2500 & orbs=6!
+	snapRewound, _, err := room.HandleCommand("p1", ClientCommand{Type: "rewind_turn", VoluntaryOptIn: true, AdCompleted: false})
+	if err != nil {
+		t.Fatalf("ad-free rewind_turn failed: %v", err)
+	}
+	if !snapRewound.RewindUsed || snapRewound.CanRewind || snapRewound.TeamOrbEnergy != 6 {
+		t.Fatalf("rewind_turn state mismatch: used=%v canRewind=%v orbs=%d", snapRewound.RewindUsed, snapRewound.CanRewind, snapRewound.TeamOrbEnergy)
+	}
+	// Second rewind in same battle MUST fail
+	if _, _, err := room.HandleCommand("p1", ClientCommand{Type: "rewind_turn", VoluntaryOptIn: true, AdCompleted: true}); err == nil {
+		t.Fatalf("second rewind_turn in same battle must be rejected")
+	}
+
+	// 8. Challenge Card speedrun rooms MUST reject rewind_turn (preserve fair speedrun leaderboard)
+	cardRoom, err := NewRoom("bat_card_norewind", CreateRoomRequest{
+		RoomCode: "555999", RegionID: "huliyun", ChallengeCardID: "TJC_pure",
+		Players: []RoomPlayerSeed{{PlayerID: "p1", SpiritID: "char_001", AdFreeOwned: true}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewRoom card: %v", err)
+	}
+	if _, _, err := cardRoom.HandleCommand("p1", ClientCommand{Type: "rewind_turn", VoluntaryOptIn: true, AdCompleted: false}); err == nil {
+		t.Fatalf("rewind_turn must be blocked on Challenge Card rooms")
+	}
+}

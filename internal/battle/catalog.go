@@ -94,9 +94,18 @@ type RegionSpec struct {
 type CurioSpec struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
+	School      string `json:"school"` // sword_break, bastion_counter, harmony_surge
 	Description string `json:"description"`
-	Kind        string `json:"kind"` // atk_pct, spd_pct, wave_shield, heal_pct, resonance_pct, shards_pct, break_pct, vuln_bonus
+	Kind        string `json:"kind"` // break_tide, vuln_detonate, break_pct, vuln_bonus, shield_blade, guard_counter_burst, heal_wrath, wave_shield, revive_resonance, orb_echo, resonance_twin, resonance_pct
 	Value       int    `json:"value"`
+}
+
+// CurioSchoolSpec defines a qualitative team resonance unlocked when >=2 curios share a school.
+type CurioSchoolSpec struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Threshold   int    `json:"threshold"`
+	Description string `json:"description"`
 }
 
 // AffixSpec defines a host-selectable realm affix (never paywalled).
@@ -153,7 +162,7 @@ var SpiritCatalog = []SpiritSpec{
 		HasGuardAction:  true,
 		DefaultOpening:  "open_qingxin_barrier",
 		DefaultPassive1: "pas_iron_counter",
-		DefaultPassive2: "pas_guard_resonance",
+		DefaultPassive2: "pas_pursuit_break",
 		Skills: []SpiritSkillSpec{
 			{ID: "char_003_basic", Slot: "basic", Name: "玄砚重击", Cost: 0, FxID: "attack-contact", TargetPolicy: "selected", Description: "稳重敲击并为自身附加防御护盾，回复 1 灵火"},
 			{ID: "char_003_s1", Slot: "skill1", Name: "玄砚镇岳", Cost: 2, FxID: "inkstone-pulse", TargetPolicy: "highest_atk_enemy", Description: "重击并嘲讽 2 回合；命中蓄力首领可压制其 30% 蓄力威力"},
@@ -170,7 +179,7 @@ var SpiritCatalog = []SpiritSpec{
 		Skill3Name: "生生不息印", Skill3Fx: "growth-awakening", Skill3Cost: 3,
 		DefaultOpening:  "open_qingxin_barrier",
 		DefaultPassive1: "pas_healing_shield",
-		DefaultPassive2: "pas_cleanse_haste",
+		DefaultPassive2: "pas_guard_resonance",
 		Skills: []SpiritSkillSpec{
 			{ID: "char_004_basic", Slot: "basic", Name: "清铃水波", Cost: 0, FxID: "bell-water", TargetPolicy: "selected", Description: "水波攻击并顺带治愈血量比例最低队友，回复 1 灵火"},
 			{ID: "char_004_s1", Slot: "skill1", Name: "灵泉回春", Cost: 2, FxID: "healing-pulse", TargetPolicy: "all_allies", Description: "全队大治疗，对半血以下危急队友触发 1.35 倍急救加成"},
@@ -317,14 +326,38 @@ var RegionCatalog = []RegionSpec{
 }
 
 var CurioCatalog = []CurioSpec{
-	{ID: "jade_edge", Name: "青玉锋芒", Description: "全队攻击力 +18%", Kind: "atk_pct", Value: 18},
-	{ID: "peach_breeze", Name: "桃溪疾风", Description: "全队行动速度 +15%", Kind: "spd_pct", Value: 15},
-	{ID: "inkstone_bastion", Name: "玄砚壁垒", Description: "每波开场全队获得 240 护盾", Kind: "wave_shield", Value: 240},
-	{ID: "lotus_spring", Name: "月莲甘露", Description: "立刻回复 30% 气血并提升治疗效果 +25%", Kind: "heal_pct", Value: 25},
-	{ID: "gourd_harmony", Name: "乾坤同鸣", Description: "全队共鸣充能效率 +35%", Kind: "resonance_pct", Value: 35},
-	{ID: "fortune_coin", Name: "招财福印", Description: "本局结算灵粹收益 +25%（零数值碾压）", Kind: "shards_pct", Value: 25},
-	{ID: "mirror_breaker", Name: "玄镜破煞符", Description: "全队破盾效率 +35%，对蓄力目标伤害 +20%", Kind: "break_pct", Value: 35},
-	{ID: "vuln_resonator", Name: "破绽共鸣印", Description: "敌方每层【破绽】额外增伤 +4%", Kind: "vuln_bonus", Value: 4},
+	// 剑破流 (sword_break): cross-teammate shield-break, vulnerability detonation & burst synergy
+	{ID: "curio_break_tide", Name: "破势回潮", School: "sword_break", Description: "任一队友击碎敌方护盾或打断首领蓄力时，全队灵火 +3 且全员行动条 +250", Kind: "break_tide", Value: 3},
+	{ID: "curio_vuln_detonate", Name: "破绽引爆", School: "sword_break", Description: "敌方【破绽】叠满 5 层时自动引爆造成 10% 最大气血真伤（封顶 900），降至 2 层并共鸣 +18", Kind: "vuln_detonate", Value: 900},
+	{ID: "mirror_breaker", Name: "玄镜破煞符", School: "sword_break", Description: "全队破盾效率 +35%，对蓄力目标伤害 +20%", Kind: "break_pct", Value: 35},
+	{ID: "vuln_resonator", Name: "破绽共鸣印", School: "sword_break", Description: "敌方每层【破绽】额外增伤 +5%", Kind: "vuln_bonus", Value: 5},
+
+	// 镇岳流 (bastion_counter): shield/heal triggers ally follow-ups, double counter & wrath
+	{ID: "curio_shield_blade", Name: "盾剑同鸣", School: "bastion_counter", Description: "队友施加护盾或治疗时，受术友方立即免费追击 1 发青玉飞剑（70% 攻，每回合限 1 次）", Kind: "shield_blade", Value: 70},
+	{ID: "curio_guard_counter_burst", Name: "山岳连震", School: "bastion_counter", Description: "【守势】或【反震壁】抵挡攻击时，向攻击者施加 2 层【破绽】并双倍反震伤害", Kind: "guard_counter_burst", Value: 2},
+	{ID: "curio_heal_wrath", Name: "甘露淬锋", School: "bastion_counter", Description: "友方受到治疗后获得【淬锋】，下次攻击伤害 +28%", Kind: "heal_wrath", Value: 28},
+	{ID: "inkstone_bastion", Name: "玄砚壁垒", School: "bastion_counter", Description: "每波开场全队获得 240 护盾", Kind: "wave_shield", Value: 240},
+
+	// 共鸣流 (harmony_surge): orb recycling, revive comeback & twin resonance bursts
+	{ID: "curio_revive_resonance", Name: "绝处逢生印", School: "harmony_surge", Description: "友方触发【生生不息印】免死回生时，全队乾坤共鸣直接充满至 100 并全队获 260 护盾", Kind: "revive_resonance", Value: 260},
+	{ID: "curio_orb_echo", Name: "润脉连珠", School: "harmony_surge", Description: "全队每累计消耗 6 点灵火，下次主动技能耗火 -1 且全队行动条 +120", Kind: "orb_echo", Value: 6},
+	{ID: "curio_resonance_twin", Name: "双葫同鸣", School: "harmony_surge", Description: "释放【乾坤共鸣】后，全体敌方追加 2 层【破绽】且全队获得 200 护盾与 +2 灵火", Kind: "resonance_twin", Value: 200},
+	{ID: "gourd_harmony", Name: "乾坤同鸣", School: "harmony_surge", Description: "全队共鸣充能效率 +35%", Kind: "resonance_pct", Value: 35},
+}
+
+var CurioSchoolCatalog = []CurioSchoolSpec{
+	{ID: "sword_break", Name: "剑破共鸣·破军斩煞", Threshold: 2, Description: "同局 ≥2 剑破奇遇：攻击 ≥3 层破绽敌人无视 25% 防御，非首领残血 ≤15% 直接斩杀"},
+	{ID: "bastion_counter", Name: "镇岳共鸣·坤元借力", Threshold: 2, Description: "同局 ≥2 镇岳奇遇：持有护盾期间主动攻击附带当前护盾 25% 附加伤害（封顶 450）"},
+	{ID: "harmony_surge", Name: "共鸣共鸣·乾坤流转", Threshold: 2, Description: "同局 ≥2 共鸣奇遇：每次主动绝技额外 +10 乾坤共鸣，且【乾坤共鸣阵】威力 +35%"},
+}
+
+func FindCurio(id string) (CurioSpec, bool) {
+	for _, c := range CurioCatalog {
+		if c.ID == id {
+			return c, true
+		}
+	}
+	return CurioSpec{}, false
 }
 
 var AffixCatalog = []AffixSpec{

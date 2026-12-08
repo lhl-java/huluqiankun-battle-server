@@ -22,8 +22,9 @@ const (
 	CurioVoteTimeoutMs   = 15000
 	MaxRecentEvents      = 16
 	MaxRecentSignals     = 6
-	MaxVulnerableStacks  = 5
-	MaxGrowthStacks      = 5
+	MaxVulnerableStacks = 5
+	MaxGrowthStacks     = 5
+	MaxCurioProcDepth   = 1
 )
 
 type CreateRoomRequest struct {
@@ -51,6 +52,8 @@ type RoomPlayerSeed struct {
 	EquippedSkinID   string `json:"equippedSkinId"`
 	FormationSigilID string `json:"formationSigilId"`
 	EmotePackID      string `json:"emotePackId"`
+	DamageSkinID     string `json:"damageSkinId"`
+	AIStance         string `json:"aiStance"` // balanced, aggressive, defensive
 	AdFreeOwned      bool   `json:"adFreeOwned"`
 	IsAI             bool   `json:"isAi"`
 }
@@ -66,6 +69,8 @@ type ActorSnapshot struct {
 	AnimAction       string  `json:"animAction"`
 	EquippedSkinID   string  `json:"equippedSkinId"`
 	FormationSigilID string  `json:"formationSigilId"`
+	DamageSkinID     string  `json:"damageSkinId"`
+	AIStance         string  `json:"aiStance"`
 	OpeningSkillID   string  `json:"openingSkillId"`
 	Passive1ID       string  `json:"passive1Id"`
 	Passive2ID       string  `json:"passive2Id"`
@@ -159,10 +164,13 @@ type BattleSnapshot struct {
 	PolarityMode      string             `json:"polarityMode"` // "", spirit_surge, blade_edge
 	VowMask           int                `json:"vowMask"`
 	VowNames          []string           `json:"vowNames"`
-	ChallengeCardID   string             `json:"challengeCardId"`
-	HeroTurnCount     int                `json:"heroTurnCount"`
-	AdRerollUsed      bool               `json:"adRerollUsed"`
-	Affixes           []string           `json:"affixes"`
+	ChallengeCardID      string             `json:"challengeCardId"`
+	HeroTurnCount        int                `json:"heroTurnCount"`
+	AdRerollUsed         bool               `json:"adRerollUsed"`
+	RewindUsed           bool               `json:"rewindUsed"`
+	CanRewind            bool               `json:"canRewind"`
+	CurioSchoolSynergies []string           `json:"curioSchoolSynergies"`
+	Affixes              []string           `json:"affixes"`
 	SharedVisualTheme string             `json:"sharedVisualTheme"`
 	SharedVisualOwner string             `json:"sharedVisualOwner"`
 	VisualCombatBonus int                `json:"visualCombatBonus"` // Hard invariant: ALWAYS 0
@@ -243,6 +251,22 @@ type actorRuntime struct {
 	LastPursuitCycle    int
 	LastGuardResCycle   int
 	LastHealShieldCycle int
+	LastShieldBladeCyc  int
+	HealWrathReady      bool
+}
+
+type turnRewindSnapshot struct {
+	Wave            int
+	TeamOrbEnergy   int
+	Resonance       int
+	HeroTurnCounter int
+	PolarityMode    string
+	BossDefeated    bool
+	OrbSpentAccum   int
+	OrbEchoDiscount bool
+	ActiveActorID   string
+	Heroes          []actorRuntime
+	Enemies         []actorRuntime
 }
 
 type Room struct {
@@ -290,6 +314,13 @@ type Room struct {
 	ShardsBonusPct    int
 	BreakBonusPct     int
 	VulnBonusPct      int
+
+	OrbSpentAccum      int
+	OrbEchoDiscount    bool
+	procDepth          int
+	LastBreakTideCycle int
+	RewindUsed         bool
+	lastTurnSnap       *turnRewindSnapshot
 
 	RerollsLeft  int
 	SkipsLeft    int
@@ -414,18 +445,24 @@ func NewRoom(battleID string, req CreateRoomRequest, onSettle func(SettlementPay
 		}
 		slot := region.HeroSlots[i%len(region.HeroSlots)]
 		maxHP := int(math.Round(float64(spec.MaxHP) * lvlScale))
+		aiStance := p.AIStance
+		if aiStance != "aggressive" && aiStance != "defensive" {
+			aiStance = "balanced"
+		}
 		hero := &actorRuntime{
 			ActorSnapshot: ActorSnapshot{
-				ActorID:        fmt.Sprintf("hero_%d", i+1),
-				PlayerID:       p.PlayerID,
-				Side:           "hero",
-				SpeciesID:      spec.ID,
-				Name:           p.Nickname,
-				Role:           spec.Role,
+				ActorID:          fmt.Sprintf("hero_%d", i+1),
+				PlayerID:         p.PlayerID,
+				Side:             "hero",
+				SpeciesID:        spec.ID,
+				Name:             p.Nickname,
+				Role:             spec.Role,
 				DirectionID:      "front_right_3_4",
 				AnimAction:       "idle",
 				EquippedSkinID:   p.EquippedSkinID,
 				FormationSigilID: p.FormationSigilID,
+				DamageSkinID:     p.DamageSkinID,
+				AIStance:         aiStance,
 				OpeningSkillID:   openingID,
 				Passive1ID:     passive1ID,
 				Passive2ID:     passive2ID,
@@ -477,6 +514,7 @@ func (r *Room) spawnWaveLocked(wave int) {
 	r.ActiveActorID = ""
 	r.TurnRemainingMs = 0
 	r.ClaimedTargetID = ""
+	r.lastTurnSnap = nil
 
 	// Reward unconsumed ReviveMark at wave boundary into Team Resonance
 	if wave > 1 {
@@ -980,6 +1018,36 @@ func (r *Room) HandleCommand(playerID string, cmd ClientCommand) (BattleSnapshot
 		}
 		return r.snapshotLocked(), nil, nil
 
+	case "rewind_turn":
+		// Voluntary on-demand 1x/battle undo-last-turn ("乾坤倒转"): forbidden on Challenge Card speedruns!
+		if r.Phase != "active" {
+			return r.snapshotLocked(), nil, fmt.Errorf("rewind_turn only allowed in active battle phase")
+		}
+		if r.ChallengeCardID != "" {
+			return r.snapshotLocked(), nil, fmt.Errorf("rewind_turn disabled in Challenge Card speedrun rooms")
+		}
+		if r.RewindUsed {
+			return r.snapshotLocked(), nil, fmt.Errorf("rewind_turn already used this battle (max 1/battle)")
+		}
+		if r.lastTurnSnap == nil {
+			return r.snapshotLocked(), nil, fmt.Errorf("no previous hero turn snapshot available to rewind")
+		}
+		if !cmd.VoluntaryOptIn {
+			return r.snapshotLocked(), nil, fmt.Errorf("forced ads forbidden: voluntaryOptIn required")
+		}
+		if !hero.AdFreeOwned && !cmd.AdCompleted {
+			return r.snapshotLocked(), nil, fmt.Errorf("complete voluntary rewarded ad or own Permanent Ad-Free Card")
+		}
+		r.restoreRewindSnapshotLocked()
+		r.RewindUsed = true
+		r.lastTurnSnap = nil
+		label := "⏳ 乾坤倒转·回溯上一回合"
+		if hero.AdFreeOwned {
+			label = "⏳ 免广特权直跳·乾坤倒转回溯上一回合"
+		}
+		r.pushEventLocked("growth-awakening", hero.ActorID, "team", label, 0, false, false, false, 0.5, 0.45)
+		return r.snapshotLocked(), nil, nil
+
 	case "extract":
 		if !r.EndlessMode || r.Wave < r.TargetWaves || r.Phase == "finished" {
 			return r.snapshotLocked(), nil, fmt.Errorf("extract only allowed in endless mode after wave %d", r.TargetWaves)
@@ -1020,13 +1088,22 @@ func (r *Room) chooseSmartAutoActionLocked(hero *actorRuntime) (string, string) 
 		targetID = claimed.ActorID
 	}
 
-	// Rule 1: Emergency heal / ReviveMark for healer
+	// Rule 1: Emergency heal / ReviveMark for healer (defensive AI stance heals earlier!)
 	if spec.ID == "char_004" {
 		lowest := r.pickLowestHPAllyLocked()
-		if lowest != nil && float64(lowest.HP)/float64(lowest.MaxHP) < 0.35 && !lowest.ReviveMark && r.canAffordSkillLocked(hero, spec.Skill3Cost) {
+		reviveThresh := 0.35
+		healThresh := 0.65
+		if hero.AIStance == "defensive" {
+			reviveThresh = 0.52
+			healThresh = 0.82
+		} else if hero.AIStance == "aggressive" {
+			reviveThresh = 0.25
+			healThresh = 0.45
+		}
+		if lowest != nil && float64(lowest.HP)/float64(lowest.MaxHP) < reviveThresh && !lowest.ReviveMark && r.canAffordSkillLocked(hero, spec.Skill3Cost) {
 			return "skill3", lowest.ActorID
 		}
-		if lowest != nil && float64(lowest.HP)/float64(lowest.MaxHP) < 0.65 && r.canAffordSkillLocked(hero, spec.Skill1Cost) {
+		if lowest != nil && float64(lowest.HP)/float64(lowest.MaxHP) < healThresh && r.canAffordSkillLocked(hero, spec.Skill1Cost) {
 			return "skill1", lowest.ActorID
 		}
 	}
@@ -1050,8 +1127,29 @@ func (r *Room) chooseSmartAutoActionLocked(hero *actorRuntime) (string, string) 
 		targetID = chargingBoss.ActorID
 	}
 
-	// Rule 4: Tank taunt & reflect wall maintenance
+	// Rule 4: Tank taunt & reflect wall maintenance (honors aggressive / defensive AI stance)
 	if spec.ID == "char_003" {
+		if hero.AIStance == "defensive" {
+			if r.canAffordSkillLocked(hero, spec.Skill2Cost) && hero.Shield < 150 {
+				return "skill2", ""
+			}
+			if hero.ReflectTurns == 0 && r.canAffordSkillLocked(hero, spec.Skill3Cost) {
+				return "skill3", ""
+			}
+			if hero.TauntTurns == 0 && r.canAffordSkillLocked(hero, spec.Skill1Cost) {
+				return "skill1", targetID
+			}
+			return "guard", ""
+		}
+		if hero.AIStance == "aggressive" {
+			if r.canAffordSkillLocked(hero, spec.Skill1Cost) {
+				return "skill1", targetID
+			}
+			if hero.ReflectTurns == 0 && r.canAffordSkillLocked(hero, spec.Skill3Cost) {
+				return "skill3", ""
+			}
+			return "basic", targetID
+		}
 		if hero.ReflectTurns == 0 && r.canAffordSkillLocked(hero, spec.Skill3Cost) {
 			return "skill3", ""
 		}
@@ -1112,6 +1210,9 @@ func (r *Room) effectiveSkillCostLocked(hero *actorRuntime, baseCost int) int {
 	if hero.MirrorDiscount {
 		cost--
 	}
+	if r.OrbEchoDiscount {
+		cost--
+	}
 	if r.PolarityMode == "spirit_surge" {
 		cost--
 	}
@@ -1130,10 +1231,35 @@ func (r *Room) consumeSkillCostLocked(hero *actorRuntime, baseCost int) bool {
 	if hero.MirrorDiscount {
 		hero.MirrorDiscount = false
 	}
+	if r.OrbEchoDiscount {
+		r.OrbEchoDiscount = false
+	}
+	// V4 Curio curio_orb_echo: every 6 cumulative orbs spent grants -1 cost next skill + team ATB +120!
+	if cost > 0 && r.hasCurioLocked("curio_orb_echo") {
+		r.OrbSpentAccum += cost
+		if r.OrbSpentAccum >= 6 {
+			r.OrbSpentAccum -= 6
+			r.OrbEchoDiscount = true
+			for _, ally := range r.Heroes {
+				if ally.Alive {
+					ally.ATB += 120
+				}
+			}
+			r.pushEventLocked("bell-water", hero.ActorID, "team", "润脉连珠·全队拉条+120", 0, false, false, false, 0.5, 0.45)
+		}
+	}
+	// V4 School Resonance harmony_surge (>=2): every active skill adds +10 bonus Team Resonance!
+	if cost > 0 && r.hasCurioSchoolLocked("harmony_surge") {
+		r.addResonanceLocked(10)
+	}
 	return true
 }
 
 func (r *Room) executeHeroActionLocked(hero *actorRuntime, action string, targetID string) {
+	// Capture lightweight 1-turn rewind snapshot before executing a hero action (allows 1x/battle undo)
+	if !r.RewindUsed && r.ChallengeCardID == "" && !hero.IsAI {
+		r.captureRewindSnapshotLocked(hero.ActorID)
+	}
 	spec := FindSpirit(hero.SpeciesID)
 	r.ActiveActorID = ""
 	r.TurnRemainingMs = 0
@@ -1143,6 +1269,10 @@ func (r *Room) executeHeroActionLocked(hero *actorRuntime, action string, target
 	if hero.EarthEmpowered {
 		atkMult *= 1.10
 		hero.EarthEmpowered = false
+	}
+	if hero.HealWrathReady {
+		atkMult *= 1.28
+		hero.HealWrathReady = false
 	}
 	healMult := 1.0 + float64(r.HealBonusPct)/100.0
 	if hero.DebuffTurns > 0 {
@@ -1243,6 +1373,7 @@ func (r *Room) executeHeroActionLocked(hero *actorRuntime, action string, target
 						}
 						hero.ShieldGranted += sh
 						r.pushEventLocked(spec.Skill2Fx, hero.ActorID, ally.ActorID, spec.Skill2Name, sh, false, true, false, ally.PosX, ally.PosY)
+						r.maybeTriggerShieldBladeLocked(hero, ally)
 					}
 				}
 			case "char_002", "char_004": // 春风净邪 / 净莲祈福: Team cleanse + heal + ATB boost
@@ -1345,6 +1476,7 @@ func (r *Room) executeHeroActionLocked(hero *actorRuntime, action string, target
 					ally.Shield += sh
 					hero.ShieldGranted += sh
 					r.pushEventLocked(spec.Skill3Fx, hero.ActorID, ally.ActorID, spec.Skill3Name, sh, false, true, false, ally.PosX, ally.PosY)
+					r.maybeTriggerShieldBladeLocked(hero, ally)
 				}
 			}
 		}
@@ -1448,9 +1580,37 @@ func (r *Room) applyHeroAttackLocked(hero, target *actorRuntime, raw float64, sh
 		}
 	}
 
+	// V4 School Resonance sword_break (>=2): >=3 vuln ignores 25% extra DEF; bastion_counter (>=2): +25% Shield bonus dmg (cap 450)
+	if target.VulnerableStacks >= 3 && r.hasCurioSchoolLocked("sword_break") {
+		armorPierce = true
+		raw *= 1.12
+	}
+	if hero.Shield > 0 && r.hasCurioSchoolLocked("bastion_counter") {
+		bonus := float64(hero.Shield) * 0.25
+		if bonus > 450 {
+			bonus = 450
+		}
+		raw += bonus
+	}
+
 	hadShield := target.Shield > 0
 	wasCharging := target.Charging
 	dmg := r.applyDamageLocked(hero, target, raw, shieldMult, armorPierce)
+
+	// V4 School Resonance sword_break (>=2): execute non-boss enemies <=15% HP
+	if target.Alive && target.Role != "boss" && r.hasCurioSchoolLocked("sword_break") && float64(target.HP)/float64(target.MaxHP) <= 0.15 {
+		execDmg := target.HP
+		target.HP = 0
+		target.Alive = false
+		target.AnimAction = "defeat"
+		hero.DamageDealt += execDmg
+		r.pushEventLocked("jade-slash", hero.ActorID, target.ActorID, "剑破共鸣·残血斩杀", execDmg, false, false, true, target.PosX, target.PosY)
+	}
+
+	// V4 Curio curio_break_tide: any shield break grants +3 team orbs & +250 team ATB!
+	if hadShield && target.Shield == 0 {
+		r.maybeTriggerBreakTideLocked(hero)
+	}
 
 	// Breaking a charging Boss's shield interrupts its charge!
 	if hadShield && wasCharging && target.Alive && target.Shield == 0 {
@@ -1469,6 +1629,7 @@ func (r *Room) interruptBossChargeLocked(breaker, boss *actorRuntime) {
 	boss.Stunned = true
 	r.addResonanceLocked(25)
 	r.pushEventLocked("control-lock", breaker.ActorID, boss.ActorID, "蓄力打断！共鸣+25", 0, false, false, true, boss.PosX, boss.PosY)
+	r.maybeTriggerBreakTideLocked(breaker)
 }
 
 func (r *Room) maybeTriggerVulnerabilityPursuitLocked(actor, target *actorRuntime) {
@@ -1519,6 +1680,14 @@ func (r *Room) applyHealLocked(healer, ally *actorRuntime, amount int) int {
 			healer.ShieldGranted += sh
 		}
 	}
+	// V4 Curio curio_heal_wrath: healed ally gains +28% next attack damage
+	if actual > 0 && r.hasCurioLocked("curio_heal_wrath") {
+		ally.HealWrathReady = true
+	}
+	// V4 Curio curio_shield_blade: healing an ally triggers free jade sword follow-up (procDepth <= 1)
+	if actual > 0 {
+		r.maybeTriggerShieldBladeLocked(healer, ally)
+	}
 	return actual
 }
 
@@ -1537,6 +1706,30 @@ func (r *Room) addVulnerabilityLocked(target *actorRuntime, stacks int) {
 	if target.VulnerableStacks > MaxVulnerableStacks {
 		target.VulnerableStacks = MaxVulnerableStacks
 	}
+	// V4 Curio curio_vuln_detonate: hitting 5 stacks automatically detonates for 10% MaxHP true dmg (cap 900) + drops to 2 + +18 Resonance!
+	if target.VulnerableStacks >= MaxVulnerableStacks && r.hasCurioLocked("curio_vuln_detonate") && r.procDepth < MaxCurioProcDepth {
+		r.procDepth++
+		defer func() { r.procDepth-- }()
+		target.VulnerableStacks = 2
+		blast := int(math.Round(float64(target.MaxHP) * 0.10))
+		if blast > 900 {
+			blast = 900
+		}
+		if blast < 80 {
+			blast = 80
+		}
+		target.HP -= blast
+		if target.HP <= 0 {
+			target.HP = 0
+			target.Alive = false
+			target.AnimAction = "defeat"
+			if target.SpeciesID == "boss_001" {
+				r.BossDefeated = true
+			}
+		}
+		r.addResonanceLocked(18)
+		r.pushEventLocked("fx_001_summon", "system", target.ActorID, "破绽引爆·五层爆裂", blast, false, false, true, target.PosX, target.PosY)
+	}
 }
 
 func (r *Room) executeResonanceLocked(caller *actorRuntime) {
@@ -1545,6 +1738,9 @@ func (r *Room) executeResonanceLocked(caller *actorRuntime) {
 	atkMult := 1.0 + float64(r.AtkBonusPct)/100.0
 	if r.WeeklyAffix.ID == "wuxing_fire" {
 		atkMult *= 1.25
+	}
+	if r.hasCurioSchoolLocked("harmony_surge") {
+		atkMult *= 1.35
 	}
 	basePower := float64(caller.ATK)*2.1*atkMult + 180
 	for _, e := range r.Enemies {
@@ -1557,6 +1753,24 @@ func (r *Room) executeResonanceLocked(caller *actorRuntime) {
 		if ally.Alive {
 			r.applyHealLocked(caller, ally, int(math.Round(float64(ally.MaxHP)*0.15)))
 		}
+	}
+	// V4 Curio curio_resonance_twin: adds 2 Vulnerability to all enemies + 200 team shield + +2 team orbs!
+	if r.hasCurioLocked("curio_resonance_twin") {
+		for _, e := range r.Enemies {
+			if e.Alive {
+				r.addVulnerabilityLocked(e, 2)
+			}
+		}
+		for _, ally := range r.Heroes {
+			if ally.Alive {
+				ally.Shield += 200
+			}
+		}
+		r.TeamOrbEnergy += 2
+		if r.TeamOrbEnergy > MaxOrbEnergy {
+			r.TeamOrbEnergy = MaxOrbEnergy
+		}
+		r.pushEventLocked("reward-spark", caller.ActorID, "team", "双葫同鸣·破绽+盾+灵火", 200, false, true, false, 0.5, 0.45)
 	}
 }
 
@@ -1687,16 +1901,23 @@ func (r *Room) applyEnemyHitToHeroLocked(enemy, hero *actorRuntime, raw float64,
 
 	// Guard / Reflect counterplay bonuses
 	if hero.Alive && (hero.Guarding || hero.ReflectTurns > 0) {
+		counterBurstMult := 1.0
+		if r.hasCurioLocked("curio_guard_counter_burst") {
+			counterBurstMult = 2.0
+			if enemy.Alive {
+				r.addVulnerabilityLocked(enemy, 2)
+			}
+		}
 		if hero.ReflectTurns > 0 && enemy.Alive {
 			ironMult := 1.0
 			if r.heroHasPassive(hero, "pas_iron_counter") {
 				ironMult += float64(hero.GrowthStacks) * 0.12
 			}
-			cdmg := r.applyDamageLocked(hero, enemy, float64(hero.DEF)*1.35*ironMult, 1.0, false)
+			cdmg := r.applyDamageLocked(hero, enemy, float64(hero.DEF)*1.35*ironMult*counterBurstMult, 1.0, false)
 			r.addResonanceLocked(6)
-			r.pushEventLocked("inkstone-pulse", hero.ActorID, enemy.ActorID, "山岳反震", cdmg, false, false, false, enemy.PosX, enemy.PosY)
+			r.pushEventLocked("inkstone-pulse", hero.ActorID, enemy.ActorID, "山岳反震", cdmg, false, false, counterBurstMult > 1.0, enemy.PosX, enemy.PosY)
 		} else if isTelegraphedBlast && hero.Guarding && enemy.Alive {
-			cdmg := r.applyDamageLocked(hero, enemy, float64(hero.DEF)*1.45, 1.0, false)
+			cdmg := r.applyDamageLocked(hero, enemy, float64(hero.DEF)*1.45*counterBurstMult, 1.0, false)
 			r.pushEventLocked("inkstone-pulse", hero.ActorID, enemy.ActorID, "化劲反震", cdmg, false, false, true, enemy.PosX, enemy.PosY)
 		}
 
@@ -1767,6 +1988,16 @@ func (r *Room) applyDamageLocked(src, dst *actorRuntime, raw float64, shieldMult
 			dst.Alive = true
 			dst.AnimAction = "cast"
 			r.pushEventLocked("growth-awakening", dst.ActorID, dst.ActorID, "生生不息免死", reviveHP, true, false, false, dst.PosX, dst.PosY)
+			// V4 Curio curio_revive_resonance: ReviveMark trigger fills Team Resonance to 100 + 260 team shield!
+			if r.hasCurioLocked("curio_revive_resonance") {
+				r.Resonance = MaxResonance
+				for _, ally := range r.Heroes {
+					if ally.Alive {
+						ally.Shield += 260
+					}
+				}
+				r.pushEventLocked("fx_001_summon", dst.ActorID, "team", "绝处逢生印·共鸣满格！", 260, false, true, true, 0.5, 0.45)
+			}
 		} else {
 			dst.HP = 0
 			dst.Alive = false
@@ -1993,6 +2224,143 @@ func (r *Room) finishLocked(result string) *SettlementPayload {
 		Players:           players,
 	}
 	return &payload
+}
+
+func (r *Room) hasCurioLocked(id string) bool {
+	for _, c := range r.ActiveCurios {
+		if c.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Room) activeCurioSchoolsLocked() []string {
+	counts := make(map[string]int)
+	for _, c := range r.ActiveCurios {
+		if c.School != "" {
+			counts[c.School]++
+		}
+	}
+	out := make([]string, 0, len(CurioSchoolCatalog))
+	for _, sc := range CurioSchoolCatalog {
+		if counts[sc.ID] >= sc.Threshold {
+			out = append(out, sc.ID)
+		}
+	}
+	return out
+}
+
+func (r *Room) hasCurioSchoolLocked(schoolID string) bool {
+	for _, s := range r.activeCurioSchoolsLocked() {
+		if s == schoolID {
+			return true
+		}
+	}
+	return false
+}
+
+// maybeTriggerShieldBladeLocked fires a free jade-sword follow-up when a teammate shields or heals an ally (procDepth <= 1).
+func (r *Room) maybeTriggerShieldBladeLocked(caster, recipient *actorRuntime) {
+	if !r.hasCurioLocked("curio_shield_blade") || r.procDepth >= MaxCurioProcDepth {
+		return
+	}
+	if recipient == nil || !recipient.Alive || recipient.LastShieldBladeCyc == r.HeroTurnCounter {
+		return
+	}
+	if len(r.Heroes) > 1 && caster != nil && caster.ActorID == recipient.ActorID {
+		return
+	}
+	target := r.pickPriorityEnemyLocked()
+	if target == nil {
+		return
+	}
+	r.procDepth++
+	defer func() { r.procDepth-- }()
+	recipient.LastShieldBladeCyc = r.HeroTurnCounter
+	dmg := r.applyDamageLocked(recipient, target, float64(recipient.ATK)*0.70, 1.0, false)
+	r.pushEventLocked("jade-slash", recipient.ActorID, target.ActorID, "盾剑同鸣·飞剑追击", dmg, false, false, true, target.PosX, target.PosY)
+}
+
+// maybeTriggerBreakTideLocked refills +3 team orbs & pulls all allies +250 ATB on shield break or Boss charge interrupt.
+func (r *Room) maybeTriggerBreakTideLocked(breaker *actorRuntime) {
+	if !r.hasCurioLocked("curio_break_tide") || r.procDepth >= MaxCurioProcDepth || r.LastBreakTideCycle == r.HeroTurnCounter {
+		return
+	}
+	r.LastBreakTideCycle = r.HeroTurnCounter
+	r.procDepth++
+	defer func() { r.procDepth-- }()
+	r.TeamOrbEnergy += 3
+	if r.TeamOrbEnergy > MaxOrbEnergy {
+		r.TeamOrbEnergy = MaxOrbEnergy
+	}
+	for _, ally := range r.Heroes {
+		if ally.Alive {
+			ally.ATB += 250
+		}
+	}
+	src := "system"
+	if breaker != nil {
+		src = breaker.ActorID
+	}
+	r.pushEventLocked("sigil-strengthen", src, "team", "破势回潮·全队灵火+3拉条+250", 0, false, false, true, 0.5, 0.45)
+}
+
+func (r *Room) captureRewindSnapshotLocked(activeActorID string) {
+	snap := &turnRewindSnapshot{
+		Wave:            r.Wave,
+		TeamOrbEnergy:   r.TeamOrbEnergy,
+		Resonance:       r.Resonance,
+		HeroTurnCounter: r.HeroTurnCounter,
+		PolarityMode:    r.PolarityMode,
+		BossDefeated:    r.BossDefeated,
+		OrbSpentAccum:   r.OrbSpentAccum,
+		OrbEchoDiscount: r.OrbEchoDiscount,
+		ActiveActorID:   activeActorID,
+		Heroes:          make([]actorRuntime, len(r.Heroes)),
+		Enemies:         make([]actorRuntime, len(r.Enemies)),
+	}
+	for i, h := range r.Heroes {
+		snap.Heroes[i] = *h
+	}
+	for i, e := range r.Enemies {
+		snap.Enemies[i] = *e
+	}
+	r.lastTurnSnap = snap
+}
+
+func (r *Room) restoreRewindSnapshotLocked() {
+	if r.lastTurnSnap == nil {
+		return
+	}
+	s := r.lastTurnSnap
+	r.Wave = s.Wave
+	r.TeamOrbEnergy = s.TeamOrbEnergy
+	r.Resonance = s.Resonance
+	r.HeroTurnCounter = s.HeroTurnCounter
+	r.PolarityMode = s.PolarityMode
+	r.BossDefeated = s.BossDefeated
+	r.OrbSpentAccum = s.OrbSpentAccum
+	r.OrbEchoDiscount = s.OrbEchoDiscount
+	r.ActiveActorID = s.ActiveActorID
+	r.TurnRemainingMs = TurnTimeoutMs
+	for i := range s.Heroes {
+		if i < len(r.Heroes) {
+			// Preserve live WS session & auto-play preference across rewind
+			liveSession := r.Heroes[i].SessionID
+			liveConn := r.Heroes[i].Connected
+			liveAuto := r.Heroes[i].AutoPlay
+			*r.Heroes[i] = s.Heroes[i]
+			r.Heroes[i].SessionID = liveSession
+			r.Heroes[i].Connected = liveConn
+			r.Heroes[i].AutoPlay = liveAuto
+		}
+	}
+	r.Enemies = make([]*actorRuntime, len(s.Enemies))
+	for i := range s.Enemies {
+		cp := s.Enemies[i]
+		r.Enemies[i] = &cp
+	}
 }
 
 func (r *Room) heroHasPassive(h *actorRuntime, passiveID string) bool {
@@ -2269,10 +2637,13 @@ func (r *Room) snapshotLocked() BattleSnapshot {
 		PolarityMode:      r.PolarityMode,
 		VowMask:           r.VowMask,
 		VowNames:          VowNamesForMask(r.VowMask),
-		ChallengeCardID:   r.ChallengeCardID,
-		HeroTurnCount:     r.HeroTurnCounter,
-		AdRerollUsed:      r.AdRerollUsed,
-		Affixes:           affixes,
+		ChallengeCardID:      r.ChallengeCardID,
+		HeroTurnCount:        r.HeroTurnCounter,
+		AdRerollUsed:         r.AdRerollUsed,
+		RewindUsed:           r.RewindUsed,
+		CanRewind:            r.Phase == "active" && !r.RewindUsed && r.ChallengeCardID == "" && r.lastTurnSnap != nil,
+		CurioSchoolSynergies: r.activeCurioSchoolsLocked(),
+		Affixes:              affixes,
 		SharedVisualTheme: r.SharedVisualTheme,
 		SharedVisualOwner: r.SharedVisualOwner,
 		VisualCombatBonus: 0, // Hard invariant: ZERO Pay-to-Win
