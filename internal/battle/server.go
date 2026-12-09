@@ -22,14 +22,16 @@ type ServerConfig struct {
 	SharedSecret        string
 	PlatformCallbackURL string
 	TickInterval        time.Duration
+	LLMDirector         LLMDirectorConfig
 }
 
 type Server struct {
-	cfg     ServerConfig
-	mu      sync.RWMutex
-	rooms   map[string]*Room
-	seq     atomic.Uint64
-	httpCli *http.Client
+	cfg      ServerConfig
+	mu       sync.RWMutex
+	rooms    map[string]*Room
+	seq      atomic.Uint64
+	httpCli  *http.Client
+	director StrategicDirector
 }
 
 func NewServer(cfg ServerConfig) *Server {
@@ -39,10 +41,15 @@ func NewServer(cfg ServerConfig) *Server {
 	if cfg.TickInterval <= 0 {
 		cfg.TickInterval = 100 * time.Millisecond
 	}
+	var director StrategicDirector
+	if d := NewOpenAICompatDirector(cfg.LLMDirector); d != nil {
+		director = d
+	}
 	return &Server{
-		cfg:     cfg,
-		rooms:   make(map[string]*Room),
-		httpCli: &http.Client{Timeout: 5 * time.Second},
+		cfg:      cfg,
+		rooms:    make(map[string]*Room),
+		httpCli:  &http.Client{Timeout: 5 * time.Second},
+		director: director,
 	}
 }
 
@@ -94,11 +101,16 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	activeRooms := len(s.rooms)
 	s.mu.RUnlock()
+	aiMode := "utility_local"
+	if s.director != nil {
+		aiMode = s.director.Mode()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":      "ok",
-		"service":     "huluqiankun-battle-server",
-		"activeRooms": activeRooms,
-		"zeroP2W":     true,
+		"status":         "ok",
+		"service":        "huluqiankun-battle-server",
+		"activeRooms":    activeRooms,
+		"zeroP2W":        true,
+		"aiDirectorMode": aiMode,
 	})
 }
 
@@ -162,6 +174,12 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if s.director != nil {
+		room.SetStrategicDirector(s.director)
+		room.mu.Lock()
+		room.maybeTriggerAsyncDirectorLocked("wave_start")
+		room.mu.Unlock()
 	}
 	s.mu.Lock()
 	s.rooms[battleID] = room

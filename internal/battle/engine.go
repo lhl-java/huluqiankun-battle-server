@@ -1,6 +1,7 @@
 package battle
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"math/rand"
@@ -94,6 +95,7 @@ type ActorSnapshot struct {
 	ReflectTurns     int     `json:"reflectTurns"`
 	Charging         bool    `json:"charging"`
 	ChargeSkill      string  `json:"chargeSkill"`
+	IntentTag        string  `json:"intentTag,omitempty"`
 	AutoPlay         bool    `json:"autoPlay"`
 	IsAI             bool    `json:"isAi"`
 	DamageDealt      int     `json:"damageDealt"`
@@ -170,6 +172,8 @@ type BattleSnapshot struct {
 	RewindUsed           bool               `json:"rewindUsed"`
 	CanRewind            bool               `json:"canRewind"`
 	CurioSchoolSynergies []string           `json:"curioSchoolSynergies"`
+	TacticalMode         string             `json:"tacticalMode"`
+	EnemyDirective       string             `json:"enemyDirective"`
 	Affixes              []string           `json:"affixes"`
 	SharedVisualTheme string             `json:"sharedVisualTheme"`
 	SharedVisualOwner string             `json:"sharedVisualOwner"`
@@ -247,6 +251,7 @@ type actorRuntime struct {
 	EarthEmpowered      bool
 	ChargeSuppressed    bool
 	BossActionCount     int
+	MobSkillCD          int
 	LastGrowthCycle     int
 	LastPursuitCycle    int
 	LastGuardResCycle   int
@@ -321,6 +326,10 @@ type Room struct {
 	LastBreakTideCycle int
 	RewindUsed         bool
 	lastTurnSnap       *turnRewindSnapshot
+	tactics            tacticalMemory
+	director           StrategicDirector
+	ctx                context.Context
+	cancel             context.CancelFunc
 
 	RerollsLeft  int
 	SkipsLeft    int
@@ -378,6 +387,7 @@ func NewRoom(battleID string, req CreateRoomRequest, onSettle func(SettlementPay
 	}
 	endless := HasAffix(affixes, "endless")
 
+	ctx, cancel := context.WithCancel(context.Background())
 	r := &Room{
 		BattleID:          battleID,
 		RoomCode:          req.RoomCode,
@@ -405,6 +415,8 @@ func NewRoom(battleID string, req CreateRoomRequest, onSettle func(SettlementPay
 		rng:               rand.New(rand.NewSource(time.Now().UnixNano())),
 		onSettle:          onSettle,
 		subscribers:       make(map[uint64]chan []byte),
+		ctx:               ctx,
+		cancel:            cancel,
 	}
 
 	if weekly.ID == "wuxing_water" {
@@ -713,6 +725,12 @@ func (r *Room) spawnWaveLocked(wave int) {
 			}
 		}
 	}
+
+	// Refresh Layer-1 tactical blackboard & kick off optional non-blocking LLM Strategic Director
+	r.tactics.EnemyFocusActorID = ""
+	r.tactics.EnemyFocusTurnsLeft = 0
+	r.refreshLocalDirectiveLocked("wave_start", wave > 1)
+	r.maybeTriggerAsyncDirectorLocked("wave_start")
 }
 
 // Connect registers a WebSocket session with a monotonic sessionID to prevent stale disconnect kicks.
@@ -859,7 +877,7 @@ func (r *Room) Step(dtMs int64) (BattleSnapshot, *SettlementPayload) {
 			r.ActiveActorID = ready.ActorID
 			r.TurnRemainingMs = TurnTimeoutMs
 			if ready.IsAI || ready.AutoPlay {
-				r.TurnRemainingMs = AutoTurnDelayMs
+				r.TurnRemainingMs = r.computeHumanTurnDelayMsLocked(ready)
 			} else if !ready.Connected && r.TurnRemainingMs > 2000 {
 				r.TurnRemainingMs = 2000
 			}
@@ -1016,6 +1034,7 @@ func (r *Room) HandleCommand(playerID string, cmd ClientCommand) (BattleSnapshot
 		if len(r.RecentSignals) > MaxRecentSignals {
 			r.RecentSignals = r.RecentSignals[len(r.RecentSignals)-MaxRecentSignals:]
 		}
+		r.recordPlayerSignalForTacticsLocked(cmd.SignalCode)
 		return r.snapshotLocked(), nil, nil
 
 	case "rewind_turn":
@@ -1073,129 +1092,6 @@ func quickSignalLabel(code string) string {
 	default:
 		return ""
 	}
-}
-
-// chooseSmartAutoActionLocked implements deterministic rule-table battle AI (borrowed from xuanming battle-script.md).
-func (r *Room) chooseSmartAutoActionLocked(hero *actorRuntime) (string, string) {
-	spec := FindSpirit(hero.SpeciesID)
-	chargingBoss := r.findChargingEnemyLocked()
-	claimed := r.pickEnemyLocked(r.ClaimedTargetID)
-	if claimed == nil {
-		claimed = r.pickPriorityEnemyLocked()
-	}
-	targetID := ""
-	if claimed != nil {
-		targetID = claimed.ActorID
-	}
-
-	// Rule 1: Emergency heal / ReviveMark for healer (defensive AI stance heals earlier!)
-	if spec.ID == "char_004" {
-		lowest := r.pickLowestHPAllyLocked()
-		reviveThresh := 0.35
-		healThresh := 0.65
-		if hero.AIStance == "defensive" {
-			reviveThresh = 0.52
-			healThresh = 0.82
-		} else if hero.AIStance == "aggressive" {
-			reviveThresh = 0.25
-			healThresh = 0.45
-		}
-		if lowest != nil && float64(lowest.HP)/float64(lowest.MaxHP) < reviveThresh && !lowest.ReviveMark && r.canAffordSkillLocked(hero, spec.Skill3Cost) {
-			return "skill3", lowest.ActorID
-		}
-		if lowest != nil && float64(lowest.HP)/float64(lowest.MaxHP) < healThresh && r.canAffordSkillLocked(hero, spec.Skill1Cost) {
-			return "skill1", lowest.ActorID
-		}
-	}
-
-	// Rule 2: Cleanse stunned / debuffed allies
-	if (spec.ID == "char_002" || spec.ID == "char_004") && r.anyAllyDebuffedLocked() && r.canAffordSkillLocked(hero, spec.Skill2Cost) {
-		return "skill2", ""
-	}
-
-	// Rule 3: Counter telegraphed Boss charge!
-	if chargingBoss != nil {
-		if spec.ID == "char_001" && r.canAffordSkillLocked(hero, spec.Skill3Cost) {
-			return "skill3", chargingBoss.ActorID
-		}
-		if spec.ID == "char_003" {
-			if r.canAffordSkillLocked(hero, spec.Skill2Cost) {
-				return "skill2", ""
-			}
-			return "guard", ""
-		}
-		targetID = chargingBoss.ActorID
-	}
-
-	// Rule 4: Tank taunt & reflect wall maintenance (honors aggressive / defensive AI stance)
-	if spec.ID == "char_003" {
-		if hero.AIStance == "defensive" {
-			if r.canAffordSkillLocked(hero, spec.Skill2Cost) && hero.Shield < 150 {
-				return "skill2", ""
-			}
-			if hero.ReflectTurns == 0 && r.canAffordSkillLocked(hero, spec.Skill3Cost) {
-				return "skill3", ""
-			}
-			if hero.TauntTurns == 0 && r.canAffordSkillLocked(hero, spec.Skill1Cost) {
-				return "skill1", targetID
-			}
-			return "guard", ""
-		}
-		if hero.AIStance == "aggressive" {
-			if r.canAffordSkillLocked(hero, spec.Skill1Cost) {
-				return "skill1", targetID
-			}
-			if hero.ReflectTurns == 0 && r.canAffordSkillLocked(hero, spec.Skill3Cost) {
-				return "skill3", ""
-			}
-			return "basic", targetID
-		}
-		if hero.ReflectTurns == 0 && r.canAffordSkillLocked(hero, spec.Skill3Cost) {
-			return "skill3", ""
-		}
-		if hero.TauntTurns == 0 && r.canAffordSkillLocked(hero, spec.Skill1Cost) {
-			return "skill1", targetID
-		}
-		if r.canAffordSkillLocked(hero, spec.Skill2Cost) {
-			return "skill2", ""
-		}
-		return "basic", targetID
-	}
-
-	// Rule 5: Water week Blade Edge favors boosted basic when low orb
-	if r.PolarityMode == "blade_edge" && r.TeamOrbEnergy <= 2 {
-		return "basic", targetID
-	}
-
-	// Rule 6: Vulnerability & DPS combo
-	switch spec.ID {
-	case "char_001":
-		if claimed != nil && claimed.Shield > 0 && r.canAffordSkillLocked(hero, spec.Skill3Cost) {
-			return "skill3", claimed.ActorID
-		}
-		if r.aliveEnemyCountLocked() >= 2 && r.hasAnyVulnerableEnemyLocked(2) && r.canAffordSkillLocked(hero, spec.Skill2Cost) {
-			return "skill2", ""
-		}
-		if r.canAffordSkillLocked(hero, spec.Skill1Cost) {
-			return "skill1", targetID
-		}
-	case "char_002":
-		if !r.hasAnyVulnerableEnemyLocked(1) && r.canAffordSkillLocked(hero, spec.Skill1Cost) {
-			return "skill1", ""
-		}
-		if r.canAffordSkillLocked(hero, spec.Skill3Cost) {
-			return "skill3", targetID
-		}
-		if r.canAffordSkillLocked(hero, spec.Skill1Cost) {
-			return "skill1", ""
-		}
-	case "char_004":
-		lowest := r.pickLowestHPAllyLocked()
-		if lowest != nil && !lowest.ReviveMark && r.canAffordSkillLocked(hero, spec.Skill3Cost) {
-			return "skill3", lowest.ActorID
-		}
-	}
-	return "basic", targetID
 }
 
 func (r *Room) canAffordSkillLocked(hero *actorRuntime, baseCost int) bool {
@@ -1503,6 +1399,9 @@ func (r *Room) executeHeroActionLocked(hero *actorRuntime, action string, target
 			r.pushEventLocked("bell-water", "system", "team", "灵水易势·灵气激荡(技能耗火-1)", 0, false, false, false, 0.5, 0.35)
 		}
 	}
+
+	r.recordHeroActionForTacticsLocked(hero, action)
+	r.refreshEnemyIntentsLocked()
 }
 
 func (r *Room) executeHeroBasicLocked(hero *actorRuntime, spec SpiritSpec, targetID string, atkMult float64) {
@@ -1627,9 +1526,12 @@ func (r *Room) interruptBossChargeLocked(breaker, boss *actorRuntime) {
 	boss.ChargeSkill = ""
 	boss.ChargeSuppressed = false
 	boss.Stunned = true
+	r.tactics.BossInterruptedCount++
 	r.addResonanceLocked(25)
 	r.pushEventLocked("control-lock", breaker.ActorID, boss.ActorID, "蓄力打断！共鸣+25", 0, false, false, true, boss.PosX, boss.PosY)
+	r.pushAICalloutLocked("enemy", boss.ActorID, "哼，竟敢断我墨海蓄力！小的们护阵！")
 	r.maybeTriggerBreakTideLocked(breaker)
+	r.refreshEnemyIntentsLocked()
 }
 
 func (r *Room) maybeTriggerVulnerabilityPursuitLocked(actor, target *actorRuntime) {
@@ -1775,10 +1677,12 @@ func (r *Room) executeResonanceLocked(caller *actorRuntime) {
 }
 
 func (r *Room) executeEnemyTurnLocked(enemy *actorRuntime) {
-	target := r.pickHeroTargetLocked()
+	target, taunted := r.pickSmartHeroTargetLocked(enemy, true)
 	if target == nil {
 		return
 	}
+	defer r.refreshEnemyIntentsLocked()
+
 	enemyAtkMult := 1.0
 	if r.WeeklyAffix.ID == "wuxing_fire" {
 		enemyAtkMult *= 1.10
@@ -1826,14 +1730,16 @@ func (r *Room) executeEnemyTurnLocked(enemy *actorRuntime) {
 			return
 		}
 
-		// Phase 1: Enter 1-turn Telegraphed Charge (every 2nd turn under vow_iron_boss, else every 3rd turn)
+		// Phase 1: Enter 1-turn Telegraphed Charge (honors vow_iron_boss tighter cadence,
+		// and adapts slightly when players are low on orbs for counter-play tension)
 		chargeInterval := 3
 		chargeMod := 2
 		if r.VowMask&4 != 0 {
 			chargeInterval = 2
 			chargeMod = 0
 		}
-		if enemy.BossActionCount%chargeInterval == chargeMod {
+		opportunisticCharge := enemy.BossActionCount >= 2 && r.TeamOrbEnergy <= 1 && enemy.MaxHP > 0 && float64(enemy.HP)/float64(enemy.MaxHP) < 0.55 && enemy.BossActionCount%2 == 0
+		if enemy.BossActionCount%chargeInterval == chargeMod || opportunisticCharge {
 			enemy.Charging = true
 			enemy.ChargeSkill = "墨海倾天"
 			enemy.ChargeSuppressed = false
@@ -1844,6 +1750,7 @@ func (r *Room) executeEnemyTurnLocked(enemy *actorRuntime) {
 			}
 			enemy.Shield += chargeShield
 			r.pushEventLocked("ink-debuff", enemy.ActorID, enemy.ActorID, "墨沼魁蓄力【墨海倾天】！", chargeShield, false, true, false, enemy.PosX, enemy.PosY)
+			r.pushAICalloutLocked("enemy", enemy.ActorID, "墨海将倾，尔等可留够破阵灵火？")
 
 			// Pursuit passive pas_pursuit_break triggers against newly charging Boss!
 			for _, h := range r.Heroes {
@@ -1853,6 +1760,25 @@ func (r *Room) executeEnemyTurnLocked(enemy *actorRuntime) {
 					r.addVulnerabilityLocked(enemy, 1)
 					r.pushEventLocked("sigil-strengthen", h.ActorID, enemy.ActorID, "蓄力断阵印", dmg, false, false, true, enemy.PosX, enemy.PosY)
 					break
+				}
+			}
+			return
+		}
+
+		// Utility-scored choice between Focused Strike and Ink AOE
+		bossAct := r.chooseBossNonChargeActionLocked(enemy, target, taunted)
+		if bossAct == "focused_strike" {
+			enemy.AnimAction = "attack"
+			dmg := r.applyEnemyHitToHeroLocked(enemy, target, float64(enemy.ATK)*1.12*enemyAtkMult, false)
+			target.DebuffTurns = 2
+			r.pushEventLocked("hit-pulse", enemy.ActorID, target.ActorID, "墨刃点杀", dmg, false, false, !target.Guarding, target.PosX, target.PosY)
+			if target.Alive && !target.Guarding && r.rng.Intn(100) < 25 {
+				if target.ControlImmune > 0 {
+					target.ControlImmune--
+					r.pushEventLocked("jade-shield", target.ActorID, target.ActorID, "稳心免疫禁锢", 0, false, true, false, target.PosX, target.PosY)
+				} else {
+					target.Stunned = true
+					r.pushEventLocked("control-lock", enemy.ActorID, target.ActorID, "玄墨禁锢", 0, false, false, false, target.PosX, target.PosY)
 				}
 			}
 			return
@@ -1876,6 +1802,48 @@ func (r *Room) executeEnemyTurnLocked(enemy *actorRuntime) {
 				r.pushEventLocked("control-lock", enemy.ActorID, target.ActorID, "玄墨禁锢", 0, false, false, false, target.PosX, target.PosY)
 			}
 		}
+		return
+	}
+
+	// Regular mob / Boss escort: Utility-scored 4-move tactical AI
+	if enemy.MobSkillCD > 0 {
+		enemy.MobSkillCD--
+	}
+	mobAct, mobTgt := r.chooseMobActionLocked(enemy, target, taunted)
+	switch mobAct {
+	case "protect_boss":
+		if mobTgt != nil && mobTgt.Alive {
+			enemy.MobSkillCD = 3
+			enemy.AnimAction = "cast"
+			sh := int(math.Round(float64(mobTgt.MaxHP) * 0.07))
+			if sh < 90 {
+				sh = 90
+			}
+			if sh > 180 {
+				sh = 180
+			}
+			mobTgt.Shield += sh
+			r.pushEventLocked("jade-shield", enemy.ActorID, mobTgt.ActorID, "苔盾护主", sh, false, true, false, mobTgt.PosX, mobTgt.PosY)
+			return
+		}
+	case "shield_crack":
+		enemy.MobSkillCD = 2
+		enemy.AnimAction = "attack"
+		dmg := r.applyDamageLocked(enemy, target, float64(enemy.ATK)*0.85*enemyAtkMult, 1.85, false)
+		r.pushEventLocked("sigil-strengthen", enemy.ActorID, target.ActorID, "破甲妖爪", dmg, false, false, target.Shield == 0, target.PosX, target.PosY)
+		return
+	case "disrupt":
+		enemy.MobSkillCD = 3
+		enemy.AnimAction = "cast"
+		dmg := r.applyEnemyHitToHeroLocked(enemy, target, float64(enemy.ATK)*0.78*enemyAtkMult, false)
+		if target.Alive {
+			target.DebuffTurns = 2
+			target.ATB -= 120
+			if target.ATB < 0 {
+				target.ATB = 0
+			}
+		}
+		r.pushEventLocked("ink-debuff", enemy.ActorID, target.ActorID, "迷烟扰心", dmg, false, false, false, target.PosX, target.PosY)
 		return
 	}
 
@@ -2136,6 +2104,9 @@ func (r *Room) finishLocked(result string) *SettlementPayload {
 	r.Phase = "finished"
 	r.Result = result
 	r.ActiveActorID = ""
+	if r.cancel != nil {
+		r.cancel()
+	}
 	if result == "victory" || result == "extracted" {
 		for _, h := range r.Heroes {
 			if h.Alive {
@@ -2501,25 +2472,6 @@ func (r *Room) hasAnyVulnerableEnemyLocked(minStacks int) bool {
 	return false
 }
 
-func (r *Room) pickHeroTargetLocked() *actorRuntime {
-	for _, h := range r.Heroes {
-		if h.Alive && h.TauntTurns > 0 {
-			h.TauntTurns--
-			return h
-		}
-	}
-	alive := make([]*actorRuntime, 0, len(r.Heroes))
-	for _, h := range r.Heroes {
-		if h.Alive {
-			alive = append(alive, h)
-		}
-	}
-	if len(alive) == 0 {
-		return nil
-	}
-	return alive[r.rng.Intn(len(alive))]
-}
-
 func (r *Room) findHeroByActorLocked(actorID string) *actorRuntime {
 	for _, h := range r.Heroes {
 		if h.ActorID == actorID {
@@ -2604,6 +2556,11 @@ func (r *Room) snapshotLocked() BattleSnapshot {
 	affixes := make([]string, len(r.Affixes))
 	copy(affixes, r.Affixes)
 
+	tacticalMode := "utility_local"
+	if r.director != nil && r.ChallengeCardID == "" {
+		tacticalMode = r.director.Mode()
+	}
+
 	return BattleSnapshot{
 		Type:              "snapshot",
 		BattleID:          r.BattleID,
@@ -2643,6 +2600,8 @@ func (r *Room) snapshotLocked() BattleSnapshot {
 		RewindUsed:           r.RewindUsed,
 		CanRewind:            r.Phase == "active" && !r.RewindUsed && r.ChallengeCardID == "" && r.lastTurnSnap != nil,
 		CurioSchoolSynergies: r.activeCurioSchoolsLocked(),
+		TacticalMode:         tacticalMode,
+		EnemyDirective:       r.tactics.Directive.SummaryLabel,
 		Affixes:              affixes,
 		SharedVisualTheme: r.SharedVisualTheme,
 		SharedVisualOwner: r.SharedVisualOwner,
