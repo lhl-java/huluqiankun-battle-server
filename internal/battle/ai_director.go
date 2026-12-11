@@ -4,12 +4,20 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+)
+
+var (
+	errDirectorRateLimited = errors.New("llm director rpm limit reached")
+	errDirectorCircuitOpen = errors.New("llm director circuit breaker open")
 )
 
 // LLMDirectorConfig configures an optional, pluggable OpenAI-compatible free LLM
@@ -18,11 +26,26 @@ import (
 // When EndpointURL is empty, the battle server runs 100% offline with Layer-1
 // Utility AI + local Tactical Blackboard.
 type LLMDirectorConfig struct {
-	EndpointURL string
-	Model       string
-	APIKey      string
-	Timeout     time.Duration
-	Cooldown    time.Duration
+	EndpointURL         string
+	Model               string
+	APIKey              string
+	Scope               string // "boss_or_vow" (default, saves free RPM) | "all"
+	MaxRPM              int    // process-wide sliding-window RPM cap (default 20)
+	Timeout             time.Duration
+	Cooldown            time.Duration
+	CircuitOpenDuration time.Duration // backoff after 3 consecutive errors (default 30s)
+}
+
+type DirectorStats struct {
+	Mode           string `json:"mode"`
+	Scope          string `json:"scope"`
+	MaxRPM         int    `json:"maxRpm"`
+	Calls          int64  `json:"calls"`
+	Applied        int64  `json:"applied"`
+	DiscardedStale int64  `json:"discardedStale"`
+	Fallbacks      int64  `json:"fallbacks"`
+	RateLimited    int64  `json:"rateLimited"`
+	CircuitOpen    bool   `json:"circuitOpen"`
 }
 
 // StrategicDirector produces macro-level tactical guidance asynchronously.
@@ -32,7 +55,11 @@ type StrategicDirector interface {
 	Mode() string
 	CooldownMs() int64
 	Timeout() time.Duration
+	ShouldTrigger(hasBoss bool, vowMask int, endlessMode bool, wave int) bool
 	RequestDirective(ctx context.Context, req DirectorContext) (TacticalDirective, error)
+	RecordApplied()
+	RecordDiscardedStale()
+	Stats() DirectorStats
 }
 
 type DirectorHeroSummary struct {
@@ -76,6 +103,17 @@ type DirectorContext struct {
 type OpenAICompatDirector struct {
 	cfg     LLMDirectorConfig
 	httpCli *http.Client
+
+	guardMu      sync.Mutex
+	recentCalls  []time.Time
+	consecErrors int
+	circuitUntil time.Time
+
+	calls          atomic.Int64
+	applied        atomic.Int64
+	discardedStale atomic.Int64
+	fallbacks      atomic.Int64
+	rateLimited    atomic.Int64
 }
 
 func NewOpenAICompatDirector(cfg LLMDirectorConfig) *OpenAICompatDirector {
@@ -84,6 +122,15 @@ func NewOpenAICompatDirector(cfg LLMDirectorConfig) *OpenAICompatDirector {
 	}
 	if strings.TrimSpace(cfg.Model) == "" {
 		cfg.Model = "qwen2.5:3b"
+	}
+	if cfg.Scope != "all" {
+		cfg.Scope = "boss_or_vow"
+	}
+	if cfg.MaxRPM <= 0 {
+		cfg.MaxRPM = 20
+	}
+	if cfg.MaxRPM > 600 {
+		cfg.MaxRPM = 600
 	}
 	if cfg.Timeout < 500*time.Millisecond {
 		cfg.Timeout = 2500 * time.Millisecond
@@ -96,6 +143,9 @@ func NewOpenAICompatDirector(cfg LLMDirectorConfig) *OpenAICompatDirector {
 	}
 	if cfg.Cooldown > 30000*time.Millisecond {
 		cfg.Cooldown = 30000 * time.Millisecond
+	}
+	if cfg.CircuitOpenDuration <= 0 {
+		cfg.CircuitOpenDuration = 30 * time.Second
 	}
 	return &OpenAICompatDirector{
 		cfg: cfg,
@@ -115,6 +165,81 @@ func (d *OpenAICompatDirector) CooldownMs() int64 {
 
 func (d *OpenAICompatDirector) Timeout() time.Duration {
 	return d.cfg.Timeout
+}
+
+func (d *OpenAICompatDirector) ShouldTrigger(hasBoss bool, vowMask int, endlessMode bool, wave int) bool {
+	if d.cfg.Scope == "all" {
+		return true
+	}
+	return hasBoss || vowMask > 0 || (endlessMode && wave >= 3)
+}
+
+func (d *OpenAICompatDirector) RecordApplied() {
+	d.applied.Add(1)
+}
+
+func (d *OpenAICompatDirector) RecordDiscardedStale() {
+	d.discardedStale.Add(1)
+}
+
+func (d *OpenAICompatDirector) Stats() DirectorStats {
+	d.guardMu.Lock()
+	circuitOpen := time.Now().Before(d.circuitUntil)
+	d.guardMu.Unlock()
+	return DirectorStats{
+		Mode:           d.Mode(),
+		Scope:          d.cfg.Scope,
+		MaxRPM:         d.cfg.MaxRPM,
+		Calls:          d.calls.Load(),
+		Applied:        d.applied.Load(),
+		DiscardedStale: d.discardedStale.Load(),
+		Fallbacks:      d.fallbacks.Load(),
+		RateLimited:    d.rateLimited.Load(),
+		CircuitOpen:    circuitOpen,
+	}
+}
+
+func (d *OpenAICompatDirector) allowRequest() error {
+	now := time.Now()
+	d.guardMu.Lock()
+	defer d.guardMu.Unlock()
+
+	if now.Before(d.circuitUntil) {
+		d.rateLimited.Add(1)
+		return errDirectorCircuitOpen
+	}
+	cutoff := now.Add(-time.Minute)
+	kept := d.recentCalls[:0]
+	for _, ts := range d.recentCalls {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	d.recentCalls = kept
+	if len(d.recentCalls) >= d.cfg.MaxRPM {
+		d.rateLimited.Add(1)
+		return errDirectorRateLimited
+	}
+	d.recentCalls = append(d.recentCalls, now)
+	return nil
+}
+
+func (d *OpenAICompatDirector) recordSuccess() {
+	d.guardMu.Lock()
+	d.consecErrors = 0
+	d.circuitUntil = time.Time{}
+	d.guardMu.Unlock()
+}
+
+func (d *OpenAICompatDirector) recordFailure() {
+	d.fallbacks.Add(1)
+	d.guardMu.Lock()
+	d.consecErrors++
+	if d.consecErrors >= 3 {
+		d.circuitUntil = time.Now().Add(d.cfg.CircuitOpenDuration)
+		d.consecErrors = 0
+	}
+	d.guardMu.Unlock()
 }
 
 type openAIChatRequest struct {
@@ -142,8 +267,13 @@ const directorSystemPrompt = `你是道家Q版多人回合制PvE游戏《葫里�
 {"enemyStrategy":"balanced|focus_healer|focus_squishy|break_shield|protect_boss","enemyTargetRole":"healer|dps|speed_support|tank|","enemyAggression":-0.35到0.35小数,"allyFocusMode":"balanced|burst_boss|clear_escorts|conserve_orbs|stabilize","allySaveOrbsForBreak":true或false,"bossCallout":"<=18字道家妖怪口吻喊话","allyCallout":"<=18字AI道友口吻喊话"}`
 
 func (d *OpenAICompatDirector) RequestDirective(ctx context.Context, req DirectorContext) (TacticalDirective, error) {
+	if err := d.allowRequest(); err != nil {
+		return TacticalDirective{}, err
+	}
+	d.calls.Add(1)
 	ctxJSON, err := json.Marshal(req)
 	if err != nil {
+		d.recordFailure()
 		return TacticalDirective{}, err
 	}
 	payload := openAIChatRequest{
@@ -157,10 +287,12 @@ func (d *OpenAICompatDirector) RequestDirective(ctx context.Context, req Directo
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
+		d.recordFailure()
 		return TacticalDirective{}, err
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.EndpointURL, bytes.NewReader(body))
 	if err != nil {
+		d.recordFailure()
 		return TacticalDirective{}, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
@@ -169,24 +301,35 @@ func (d *OpenAICompatDirector) RequestDirective(ctx context.Context, req Directo
 	}
 	resp, err := d.httpCli.Do(httpReq)
 	if err != nil {
+		d.recordFailure()
 		return TacticalDirective{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		d.recordFailure()
 		return TacticalDirective{}, fmt.Errorf("llm director http %d", resp.StatusCode)
 	}
 	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	if err != nil {
+		d.recordFailure()
 		return TacticalDirective{}, err
 	}
 	var parsed openAIChatResponse
 	if err := json.Unmarshal(rawBody, &parsed); err != nil {
+		d.recordFailure()
 		return TacticalDirective{}, err
 	}
 	if len(parsed.Choices) == 0 {
+		d.recordFailure()
 		return TacticalDirective{}, fmt.Errorf("llm director returned 0 choices")
 	}
-	return ParseLLMDirectiveContent(parsed.Choices[0].Message.Content, req.Wave)
+	dir, err := ParseLLMDirectiveContent(parsed.Choices[0].Message.Content, req.Wave)
+	if err != nil {
+		d.recordFailure()
+		return TacticalDirective{}, err
+	}
+	d.recordSuccess()
+	return dir, nil
 }
 
 // ParseLLMDirectiveContent extracts and strictly validates/clamps a macro
@@ -321,6 +464,16 @@ func (r *Room) maybeTriggerAsyncDirectorLocked(reason string) {
 	if r.tactics.DirectorInFlight {
 		return
 	}
+	hasBoss := false
+	for _, e := range r.Enemies {
+		if e.Alive && e.SpeciesID == "boss_001" {
+			hasBoss = true
+			break
+		}
+	}
+	if !r.director.ShouldTrigger(hasBoss, r.VowMask, r.EndlessMode, r.Wave) {
+		return
+	}
 	cooldownMs := r.director.CooldownMs()
 	if cooldownMs <= 0 {
 		cooldownMs = DirectorDefaultCooldown
@@ -375,7 +528,13 @@ func (r *Room) applyAsyncDirective(reqWave int, raw TacticalDirective) (bool, Ba
 
 	r.tactics.DirectorInFlight = false
 	if r.Phase == "finished" || r.Wave != reqWave {
+		if r.director != nil {
+			r.director.RecordDiscardedStale()
+		}
 		return false, BattleSnapshot{}
+	}
+	if r.director != nil {
+		r.director.RecordApplied()
 	}
 	dir := normalizeDirective(raw, reqWave, "llm")
 	dir.ExpiresAtMs = r.ElapsedMs + DirectiveTTLMs

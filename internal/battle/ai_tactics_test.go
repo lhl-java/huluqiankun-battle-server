@@ -135,6 +135,8 @@ func TestV5AsyncFreeLLMDirectorNonBlockingEpochGuardAndFallback(t *testing.T) {
 	director := NewOpenAICompatDirector(LLMDirectorConfig{
 		EndpointURL: mockLLM.URL,
 		Model:       "qwen2.5:3b",
+		Scope:       "all",
+		MaxRPM:      30,
 		Timeout:     1500 * time.Millisecond,
 		Cooldown:    3000 * time.Millisecond,
 	})
@@ -256,5 +258,126 @@ func TestV5AsyncFreeLLMDirectorNonBlockingEpochGuardAndFallback(t *testing.T) {
 	}
 	if cardRoom.Snapshot().TacticalMode != "utility_local" {
 		t.Fatalf("expected Challenge Card room TacticalMode=utility_local, got %q", cardRoom.Snapshot().TacticalMode)
+	}
+}
+
+func TestV5LLMScopeGateRPMLimiterAndCircuitBreaker(t *testing.T) {
+	var hits atomic.Int32
+	var failMode atomic.Bool
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if failMode.Load() {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]string{"content": `{"enemyStrategy":"break_shield","enemyTargetRole":"tank","enemyAggression":0.15,"allyFocusMode":"burst_boss","allySaveOrbsForBreak":false}`}},
+			},
+		})
+	}))
+	defer mockLLM.Close()
+
+	// 1. Default scope "boss_or_vow" MUST skip regular Wave-1 mob fights and trigger on Boss / Vow rooms
+	scopedDir := NewOpenAICompatDirector(LLMDirectorConfig{
+		EndpointURL: mockLLM.URL,
+		Model:       "qwen2.5:3b",
+		Scope:       "boss_or_vow",
+		MaxRPM:      2,
+	})
+	if scopedDir.ShouldTrigger(false, 0, false, 1) {
+		t.Fatalf("boss_or_vow scope must skip regular wave-1 mob fight")
+	}
+	if !scopedDir.ShouldTrigger(true, 0, false, 2) || !scopedDir.ShouldTrigger(false, 4, false, 1) || !scopedDir.ShouldTrigger(false, 0, true, 3) {
+		t.Fatalf("boss_or_vow scope must trigger on boss wave, vow rooms, or endless wave >=3")
+	}
+
+	// 2. Process-wide RPM limiter (MaxRPM = 2) caps 3rd call without hitting HTTP backend
+	for i := 0; i < 2; i++ {
+		if _, err := scopedDir.RequestDirective(t.Context(), DirectorContext{Wave: 1}); err != nil {
+			t.Fatalf("call %d unexpectedly failed: %v", i+1, err)
+		}
+	}
+	if _, err := scopedDir.RequestDirective(t.Context(), DirectorContext{Wave: 1}); err == nil {
+		t.Fatalf("expected 3rd call to be rejected by MaxRPM=2 limiter")
+	}
+	if hits.Load() != 2 || scopedDir.Stats().RateLimited != 1 {
+		t.Fatalf("unexpected rpm stats: hits=%d stats=%+v", hits.Load(), scopedDir.Stats())
+	}
+
+	// 3. 3-strike circuit breaker opens after 3 consecutive 429s and blocks 4th call in 0ms
+	failMode.Store(true)
+	cbDir := NewOpenAICompatDirector(LLMDirectorConfig{
+		EndpointURL:         mockLLM.URL,
+		Scope:               "all",
+		MaxRPM:              50,
+		CircuitOpenDuration: 5 * time.Second,
+	})
+	hitsBefore := hits.Load()
+	for i := 0; i < 3; i++ {
+		_, _ = cbDir.RequestDirective(t.Context(), DirectorContext{Wave: 1})
+	}
+	if !cbDir.Stats().CircuitOpen {
+		t.Fatalf("expected circuit breaker to open after 3 consecutive 429 failures")
+	}
+	_, _ = cbDir.RequestDirective(t.Context(), DirectorContext{Wave: 1})
+	if hits.Load() != hitsBefore+3 {
+		t.Fatalf("open circuit breaker should not hit HTTP backend: hitsBefore=%d hitsNow=%d", hitsBefore, hits.Load())
+	}
+}
+
+func TestV5MonteCarloPvEBalanceAcrossRegionsAndPartySizes(t *testing.T) {
+	// Simulate automated V5 Utility AI battles across all 6 regions & 1..5 party sizes
+	// to verify zero panics, zero infinite loops, and smooth non-grindy win-rate.
+	spirits := []string{"char_001", "char_002", "char_003", "char_004", "char_001"}
+	wins := 0
+	total := 0
+	for rIdx, reg := range RegionCatalog {
+		partySize := (rIdx % 5) + 1
+		players := make([]RoomPlayerSeed, 0, partySize)
+		for i := 0; i < partySize; i++ {
+			players = append(players, RoomPlayerSeed{
+				PlayerID:    "mc_" + spirits[i] + "_" + string(rune('a'+i)),
+				Nickname:    "试炼道友",
+				SpiritID:    spirits[i],
+				SpiritLevel: 5 + rIdx,
+				IsAI:        i > 0,
+			})
+		}
+		room, err := NewRoom("mc_"+reg.ID, CreateRoomRequest{
+			RoomCode:        "777000",
+			RegionID:        reg.ID,
+			DurationMinutes: 3,
+			FormationID:     "huyi",
+			Players:         players,
+		}, nil)
+		if err != nil {
+			t.Fatalf("NewRoom(%s): %v", reg.ID, err)
+		}
+		_, _, _ = room.HandleCommand(players[0].PlayerID, ClientCommand{Type: "toggle_auto"})
+
+		var settlement *SettlementPayload
+		for step := 0; step < 1200 && settlement == nil; step++ {
+			snap, s := room.Step(200)
+			if s != nil {
+				settlement = s
+				break
+			}
+			if snap.Phase == "curio_vote" && len(snap.CurioOptions) > 0 {
+				_, _, _ = room.HandleCommand(players[0].PlayerID, ClientCommand{Type: "curio_vote", CurioID: snap.CurioOptions[0].ID})
+			} else if snap.Resonance >= MaxResonance {
+				_, settlement, _ = room.HandleCommand(players[0].PlayerID, ClientCommand{Type: "resonance"})
+			}
+		}
+		if settlement == nil {
+			t.Fatalf("Monte Carlo battle stalled in region=%s party=%d", reg.ID, partySize)
+		}
+		total++
+		if settlement.Result == "victory" {
+			wins++
+		}
+	}
+	if wins < total-1 {
+		t.Fatalf("V5 PvE Utility AI balance too punishing: wins=%d/%d", wins, total)
 	}
 }

@@ -37,6 +37,8 @@ type CreateRoomRequest struct {
 	WeeklyAffixID     string           `json:"weeklyAffixId"` // Frozen at room creation; defaults to CurrentWeeklyWuXing(now)
 	VowMask           int              `json:"vowMask"`       // 0..15 optional Trial Vows (0 P2W)
 	ChallengeCardID   string           `json:"challengeCardId"`
+	AllowSpectateChat *bool            `json:"allowSpectateChat,omitempty"` // nil defaults true; frozen at room start
+	Puzzle            *PuzzleConfig    `json:"puzzle,omitempty"`            // optional fair 1..6-turn Tactical Puzzle
 	SharedVisualTheme string           `json:"sharedVisualTheme"`
 	SharedVisualOwner string           `json:"sharedVisualOwner"`
 	Players           []RoomPlayerSeed `json:"players"`
@@ -169,6 +171,12 @@ type BattleSnapshot struct {
 	ChallengeCardID      string             `json:"challengeCardId"`
 	HeroTurnCount        int                `json:"heroTurnCount"`
 	AdRerollUsed         bool               `json:"adRerollUsed"`
+	AllowSpectateChat    bool               `json:"allowSpectateChat"`
+	SpectatorCount       int                `json:"spectatorCount"`
+	PuzzleID             string             `json:"puzzleId,omitempty"`
+	PuzzleTitle          string             `json:"puzzleTitle,omitempty"`
+	PuzzleMaxTurns       int                `json:"puzzleMaxTurns,omitempty"`
+	PuzzleBannedAction   string             `json:"puzzleBannedAction,omitempty"`
 	RewindUsed           bool               `json:"rewindUsed"`
 	CanRewind            bool               `json:"canRewind"`
 	CurioSchoolSynergies []string           `json:"curioSchoolSynergies"`
@@ -209,6 +217,9 @@ type SettlementPayload struct {
 	VowMask           int                `json:"vowMask"`
 	VowCount          int                `json:"vowCount"`
 	ChallengeCardID   string             `json:"challengeCardId"`
+	PuzzleID          string             `json:"puzzleId,omitempty"`
+	PuzzleSpecRevision int               `json:"puzzleSpecRevision,omitempty"`
+	PuzzleIsVerify    bool               `json:"puzzleIsVerify,omitempty"`
 	TotalHeroTurns    int                `json:"totalHeroTurns"`
 	Result            string             `json:"result"`
 	WavesCleared      int                `json:"wavesCleared"`
@@ -284,6 +295,8 @@ type Room struct {
 	WeeklyAffix       WeeklyWuXingSpec
 	VowMask           int
 	ChallengeCardID   string
+	AllowSpectateChat bool
+	Puzzle            *PuzzleConfig
 	AdRerollUsed      bool
 	DurationMinutes   int
 	Affixes           []string
@@ -351,6 +364,7 @@ type Room struct {
 	settled       bool
 	onSettle      func(SettlementPayload)
 	subscribers   map[uint64]chan []byte
+	spectators    map[uint64]*spectatorRuntime
 }
 
 func NewRoom(battleID string, req CreateRoomRequest, onSettle func(SettlementPayload)) (*Room, error) {
@@ -372,6 +386,14 @@ func NewRoom(battleID string, req CreateRoomRequest, onSettle func(SettlementPay
 	if req.VowMask < 0 || req.VowMask > MaxVowMask {
 		return nil, fmt.Errorf("invalid vowMask %d (must be 0..%d)", req.VowMask, MaxVowMask)
 	}
+	puzzleCfg, err := validateAndNormalizePuzzle(req.Puzzle)
+	if err != nil {
+		return nil, err
+	}
+	allowSpectateChat := true
+	if req.AllowSpectateChat != nil {
+		allowSpectateChat = *req.AllowSpectateChat
+	}
 
 	affixes := make([]string, 0, len(req.Affixes))
 	for _, a := range req.Affixes {
@@ -386,6 +408,12 @@ func NewRoom(battleID string, req CreateRoomRequest, onSettle func(SettlementPay
 		targetWaves = 4
 	}
 	endless := HasAffix(affixes, "endless")
+	rngSeed := time.Now().UnixNano()
+	if puzzleCfg != nil {
+		targetWaves = 1
+		endless = false
+		rngSeed = puzzleSeed(puzzleCfg.PuzzleID, puzzleCfg.SpecRevision)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &Room{
@@ -396,6 +424,8 @@ func NewRoom(battleID string, req CreateRoomRequest, onSettle func(SettlementPay
 		WeeklyAffix:       weekly,
 		VowMask:           req.VowMask,
 		ChallengeCardID:   req.ChallengeCardID,
+		AllowSpectateChat: allowSpectateChat,
+		Puzzle:            puzzleCfg,
 		DurationMinutes:   duration,
 		Affixes:           affixes,
 		SharedVisualTheme: req.SharedVisualTheme,
@@ -412,9 +442,10 @@ func NewRoom(battleID string, req CreateRoomRequest, onSettle func(SettlementPay
 		CurioVotes:        make(map[string]string),
 		RecentEvents:      make([]FxEvent, 0, MaxRecentEvents),
 		RecentSignals:     make([]QuickSignalEvent, 0, MaxRecentSignals),
-		rng:               rand.New(rand.NewSource(time.Now().UnixNano())),
+		rng:               rand.New(rand.NewSource(rngSeed)),
 		onSettle:          onSettle,
 		subscribers:       make(map[uint64]chan []byte),
+		spectators:        make(map[uint64]*spectatorRuntime),
 		ctx:               ctx,
 		cancel:            cancel,
 	}
@@ -441,6 +472,9 @@ func NewRoom(battleID string, req CreateRoomRequest, onSettle func(SettlementPay
 		spec := FindSpirit(p.SpiritID)
 		distinctRoles[spec.Role] = true
 		level := p.SpiritLevel
+		if puzzleCfg != nil {
+			level = 5 // Fair standardized puzzle stats regardless of account progression
+		}
 		if level < 1 {
 			level = 1
 		}
@@ -557,6 +591,11 @@ func (r *Room) spawnWaveLocked(wave int) {
 	playerScale := 0.55 + 0.45*float64(len(r.Heroes))
 	waveScale := 1.0 + float64(wave-1)*0.20
 	diff := r.Region.DifficultyMult * playerScale * waveScale
+
+	if r.Puzzle != nil {
+		r.spawnPuzzleWaveLocked()
+		return
+	}
 
 	isBossWave := wave >= r.TargetWaves && (wave == r.TargetWaves || wave%3 == 0)
 	if isBossWave {
@@ -908,6 +947,9 @@ func (r *Room) HandleCommand(playerID string, cmd ClientCommand) (BattleSnapshot
 		if r.ActiveActorID != hero.ActorID {
 			return r.snapshotLocked(), nil, fmt.Errorf("not %s's turn (active: %s)", hero.ActorID, r.ActiveActorID)
 		}
+		if r.Puzzle != nil && r.Puzzle.BannedAction != "" && cmd.Action == r.Puzzle.BannedAction {
+			return r.snapshotLocked(), nil, fmt.Errorf("action %q is banned in this tactical puzzle", cmd.Action)
+		}
 		r.executeHeroActionLocked(hero, cmd.Action, cmd.TargetID)
 		settlement := r.checkWaveAndOutcomeLocked()
 		return r.snapshotLocked(), settlement, nil
@@ -1038,12 +1080,15 @@ func (r *Room) HandleCommand(playerID string, cmd ClientCommand) (BattleSnapshot
 		return r.snapshotLocked(), nil, nil
 
 	case "rewind_turn":
-		// Voluntary on-demand 1x/battle undo-last-turn ("乾坤倒转"): forbidden on Challenge Card speedruns!
+		// Voluntary on-demand 1x/battle undo-last-turn ("乾坤倒转"): forbidden on Challenge Card speedruns and Tactical Puzzles!
 		if r.Phase != "active" {
 			return r.snapshotLocked(), nil, fmt.Errorf("rewind_turn only allowed in active battle phase")
 		}
 		if r.ChallengeCardID != "" {
 			return r.snapshotLocked(), nil, fmt.Errorf("rewind_turn disabled in Challenge Card speedrun rooms")
+		}
+		if r.Puzzle != nil {
+			return r.snapshotLocked(), nil, fmt.Errorf("rewind_turn disabled in Tactical Puzzle rooms")
 		}
 		if r.RewindUsed {
 			return r.snapshotLocked(), nil, fmt.Errorf("rewind_turn already used this battle (max 1/battle)")
@@ -1065,6 +1110,7 @@ func (r *Room) HandleCommand(playerID string, cmd ClientCommand) (BattleSnapshot
 			label = "⏳ 免广特权直跳·乾坤倒转回溯上一回合"
 		}
 		r.pushEventLocked("growth-awakening", hero.ActorID, "team", label, 0, false, false, false, 0.5, 0.45)
+		r.pushAICalloutLocked("enemy", "", "竟能逆转乾坤？！再来过！")
 		return r.snapshotLocked(), nil, nil
 
 	case "extract":
@@ -1153,7 +1199,7 @@ func (r *Room) consumeSkillCostLocked(hero *actorRuntime, baseCost int) bool {
 
 func (r *Room) executeHeroActionLocked(hero *actorRuntime, action string, targetID string) {
 	// Capture lightweight 1-turn rewind snapshot before executing a hero action (allows 1x/battle undo)
-	if !r.RewindUsed && r.ChallengeCardID == "" && !hero.IsAI {
+	if !r.RewindUsed && r.ChallengeCardID == "" && r.Puzzle == nil && !hero.IsAI {
 		r.captureRewindSnapshotLocked(hero.ActorID)
 	}
 	spec := FindSpirit(hero.SpeciesID)
@@ -1674,6 +1720,7 @@ func (r *Room) executeResonanceLocked(caller *actorRuntime) {
 		}
 		r.pushEventLocked("reward-spark", caller.ActorID, "team", "双葫同鸣·破绽+盾+灵火", 200, false, true, false, 0.5, 0.45)
 	}
+	r.pushAICalloutLocked("ally", "", "乾坤共鸣成了，乘胜追击！")
 }
 
 func (r *Room) executeEnemyTurnLocked(enemy *actorRuntime) {
@@ -1694,14 +1741,20 @@ func (r *Room) executeEnemyTurnLocked(enemy *actorRuntime) {
 
 	if enemy.SpeciesID == "boss_001" {
 		enemy.BossActionCount++
-		// Wood week challenge: Boss heals 5% HP every 3rd Boss turn
-		if r.WeeklyAffix.ID == "wuxing_wood" && enemy.BossActionCount%3 == 0 && enemy.HP < enemy.MaxHP {
+		// Wood week challenge: Boss heals 5% HP every 3rd Boss turn (capped at 4 procs to prevent solo-support stalemates)
+		if r.WeeklyAffix.ID == "wuxing_wood" && enemy.BossActionCount%3 == 0 && enemy.BossActionCount <= 12 && enemy.HP < enemy.MaxHP {
 			heal := int(math.Round(float64(enemy.MaxHP) * 0.05))
 			enemy.HP += heal
 			if enemy.HP > enemy.MaxHP {
 				enemy.HP = enemy.MaxHP
 			}
 			r.pushEventLocked("healing-pulse", enemy.ActorID, enemy.ActorID, "木周·妖木回生", heal, true, false, false, enemy.PosX, enemy.PosY)
+		}
+		// Anti-stalemate escalation: if a boss wave drags past 18 boss actions, escalate pressure so fights resolve decisively
+		if enemy.BossActionCount >= 18 && enemy.BossActionCount%3 == 0 {
+			r.AtkBonusPct += 8
+			enemy.ATK = int(math.Round(float64(enemy.ATK) * 1.06))
+			r.pushEventLocked("sigil-strengthen", enemy.ActorID, "team", "阵眼破僵·双攻激增", 0, false, false, false, 0.5, 0.45)
 		}
 
 		// Phase 2 of telegraphed charge: unleash 墨海倾天!
@@ -2011,6 +2064,9 @@ func (r *Room) checkWaveAndOutcomeLocked() *SettlementPayload {
 		}
 	}
 	if enemiesAlive > 0 {
+		if r.Puzzle != nil && r.Puzzle.MaxHeroTurns > 0 && r.HeroTurnCounter >= r.Puzzle.MaxHeroTurns {
+			return r.finishLocked("defeat")
+		}
 		return nil
 	}
 
@@ -2030,10 +2086,33 @@ func (r *Room) checkWaveAndOutcomeLocked() *SettlementPayload {
 }
 
 func (r *Room) rollCurioOptionsLocked() []CurioSpec {
-	perm := r.rng.Perm(len(CurioCatalog))
+	owned := make(map[string]bool, len(r.ActiveCurios))
+	for _, c := range r.ActiveCurios {
+		owned[c.ID] = true
+	}
+	unowned := make([]CurioSpec, 0, len(CurioCatalog))
+	fallback := make([]CurioSpec, 0, len(r.ActiveCurios))
+	for _, c := range CurioCatalog {
+		if owned[c.ID] {
+			fallback = append(fallback, c)
+		} else {
+			unowned = append(unowned, c)
+		}
+	}
 	opts := make([]CurioSpec, 0, 3)
-	for i := 0; i < 3 && i < len(perm); i++ {
-		opts = append(opts, CurioCatalog[perm[i]])
+	for _, idx := range r.rng.Perm(len(unowned)) {
+		if len(opts) >= 3 {
+			break
+		}
+		opts = append(opts, unowned[idx])
+	}
+	if len(opts) < 3 {
+		for _, idx := range r.rng.Perm(len(fallback)) {
+			if len(opts) >= 3 {
+				break
+			}
+			opts = append(opts, fallback[idx])
+		}
 	}
 	return opts
 }
@@ -2169,17 +2248,32 @@ func (r *Room) finishLocked(result string) *SettlementPayload {
 	if result == "defeat" {
 		passXP = 50 + wavesCleared*30
 	}
+	var puzzleID string
+	var puzzleRev int
+	var puzzleVerify bool
+	if r.Puzzle != nil {
+		// Fair Tactical Puzzle Workshop: strictly 0 shards, 0 coins, 0 XP (zero farming inflation!)
+		shards = 0
+		cosmeticCoins = 0
+		passXP = 0
+		puzzleID = r.Puzzle.PuzzleID
+		puzzleRev = r.Puzzle.SpecRevision
+		puzzleVerify = r.Puzzle.IsAuthorVerify
+	}
 
 	payload := SettlementPayload{
-		BattleID:          r.BattleID,
-		RoomCode:          r.RoomCode,
-		RegionID:          r.Region.ID,
-		WeeklyAffixID:     r.WeeklyAffix.ID,
-		FormationID:       r.Formation.ID,
-		VowMask:           r.VowMask,
-		VowCount:          VowCountForMask(r.VowMask),
-		ChallengeCardID:   r.ChallengeCardID,
-		TotalHeroTurns:    r.HeroTurnCounter,
+		BattleID:           r.BattleID,
+		RoomCode:           r.RoomCode,
+		RegionID:           r.Region.ID,
+		WeeklyAffixID:      r.WeeklyAffix.ID,
+		FormationID:        r.Formation.ID,
+		VowMask:            r.VowMask,
+		VowCount:           VowCountForMask(r.VowMask),
+		ChallengeCardID:    r.ChallengeCardID,
+		PuzzleID:           puzzleID,
+		PuzzleSpecRevision: puzzleRev,
+		PuzzleIsVerify:     puzzleVerify,
+		TotalHeroTurns:     r.HeroTurnCounter,
 		Result:            result,
 		WavesCleared:      wavesCleared,
 		DurationMs:        r.ElapsedMs,
@@ -2561,6 +2655,15 @@ func (r *Room) snapshotLocked() BattleSnapshot {
 		tacticalMode = r.director.Mode()
 	}
 
+	var snapPuzzleID, snapPuzzleTitle, snapPuzzleBanned string
+	var snapPuzzleMaxTurns int
+	if r.Puzzle != nil {
+		snapPuzzleID = r.Puzzle.PuzzleID
+		snapPuzzleTitle = r.Puzzle.Title
+		snapPuzzleMaxTurns = r.Puzzle.MaxHeroTurns
+		snapPuzzleBanned = r.Puzzle.BannedAction
+	}
+
 	return BattleSnapshot{
 		Type:              "snapshot",
 		BattleID:          r.BattleID,
@@ -2597,8 +2700,14 @@ func (r *Room) snapshotLocked() BattleSnapshot {
 		ChallengeCardID:      r.ChallengeCardID,
 		HeroTurnCount:        r.HeroTurnCounter,
 		AdRerollUsed:         r.AdRerollUsed,
+		AllowSpectateChat:    r.AllowSpectateChat,
+		SpectatorCount:       len(r.spectators),
+		PuzzleID:             snapPuzzleID,
+		PuzzleTitle:          snapPuzzleTitle,
+		PuzzleMaxTurns:       snapPuzzleMaxTurns,
+		PuzzleBannedAction:   snapPuzzleBanned,
 		RewindUsed:           r.RewindUsed,
-		CanRewind:            r.Phase == "active" && !r.RewindUsed && r.ChallengeCardID == "" && r.lastTurnSnap != nil,
+		CanRewind:            r.Phase == "active" && !r.RewindUsed && r.ChallengeCardID == "" && r.Puzzle == nil && r.lastTurnSnap != nil,
 		CurioSchoolSynergies: r.activeCurioSchoolsLocked(),
 		TacticalMode:         tacticalMode,
 		EnemyDirective:       r.tactics.Directive.SummaryLabel,

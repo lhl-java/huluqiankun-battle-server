@@ -18,6 +18,8 @@ import (
 	"github.com/lhl-java/huluqiankun-battle-server/internal/ws"
 )
 
+var finishedRoomRetention = 2 * time.Minute
+
 type ServerConfig struct {
 	SharedSecret        string
 	PlatformCallbackURL string
@@ -73,6 +75,9 @@ func corsMiddleware(next http.Handler) http.Handler {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -102,15 +107,18 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	activeRooms := len(s.rooms)
 	s.mu.RUnlock()
 	aiMode := "utility_local"
+	aiStats := DirectorStats{Mode: "utility_local", Scope: "local"}
 	if s.director != nil {
 		aiMode = s.director.Mode()
+		aiStats = s.director.Stats()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":         "ok",
-		"service":        "huluqiankun-battle-server",
-		"activeRooms":    activeRooms,
-		"zeroP2W":        true,
-		"aiDirectorMode": aiMode,
+		"status":          "ok",
+		"service":         "huluqiankun-battle-server",
+		"activeRooms":     activeRooms,
+		"zeroP2W":         true,
+		"aiDirectorMode":  aiMode,
+		"aiDirectorStats": aiStats,
 	})
 }
 
@@ -204,6 +212,7 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 
 type ReconnectTicketRequest struct {
 	PlayerID string `json:"playerId"`
+	Role     string `json:"role,omitempty"` // "" (hero) or "spectator"
 }
 
 type ReconnectTicketResponse struct {
@@ -238,11 +247,24 @@ func (s *Server) handleRoomTicket(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "battle not found")
 		return
 	}
+	exp := time.Now().Add(30 * time.Minute).Unix()
+	if req.Role == "spectator" {
+		if req.PlayerID == "" {
+			writeErr(w, http.StatusBadRequest, "playerId required")
+			return
+		}
+		writeJSON(w, http.StatusOK, ReconnectTicketResponse{
+			BattleID: battleID,
+			PlayerID: req.PlayerID,
+			Ticket:   s.SignTicket(battleID, "spec:"+req.PlayerID, exp),
+			WsPath:   "/ws",
+		})
+		return
+	}
 	if !room.HasPlayer(req.PlayerID) {
 		writeErr(w, http.StatusForbidden, "player not in battle")
 		return
 	}
-	exp := time.Now().Add(30 * time.Minute).Unix()
 	writeJSON(w, http.StatusOK, ReconnectTicketResponse{
 		BattleID: battleID,
 		PlayerID: req.PlayerID,
@@ -266,7 +288,13 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	battleID := q.Get("battleId")
 	playerID := q.Get("playerId")
 	ticket := q.Get("ticket")
-	if battleID == "" || playerID == "" || !s.VerifyTicket(battleID, playerID, ticket) {
+	role := q.Get("role")
+	isSpectator := role == "spectator"
+	verifySubject := playerID
+	if isSpectator {
+		verifySubject = "spec:" + playerID
+	}
+	if battleID == "" || playerID == "" || !s.VerifyTicket(battleID, verifySubject, ticket) {
 		writeErr(w, http.StatusUnauthorized, "invalid battle ticket")
 		return
 	}
@@ -281,10 +309,21 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	outCh := make(chan []byte, 32)
-	sessionID, ok := room.Connect(playerID, outCh)
-	if !ok {
-		_ = conn.Close()
-		return
+	var sessionID uint64
+	if isSpectator {
+		sid, err := room.ConnectSpectator(playerID, q.Get("nickname"), outCh)
+		if err != nil {
+			_ = conn.Close()
+			return
+		}
+		sessionID = sid
+	} else {
+		sid, ok := room.Connect(playerID, outCh)
+		if !ok {
+			_ = conn.Close()
+			return
+		}
+		sessionID = sid
 	}
 
 	// Immediately send initial authoritative snapshot
@@ -292,28 +331,61 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		_ = conn.WriteText(raw)
 	}
 
+	stopCh := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for msg := range outCh {
-			if err := conn.WriteText(msg); err != nil {
+		for {
+			select {
+			case <-stopCh:
 				return
+			case msg := <-outCh:
+				if err := conn.WriteText(msg); err != nil {
+					return
+				}
 			}
 		}
 	}()
 
 	defer func() {
-		room.Disconnect(playerID, sessionID)
-		close(outCh)
+		if isSpectator {
+			room.DisconnectSpectator(sessionID)
+		} else {
+			room.Disconnect(playerID, sessionID)
+		}
+		close(stopCh)
 		_ = conn.Close()
 		<-done
 	}()
+
+	const (
+		wsRateBurst   = 40.0
+		wsRatePerSec  = 25.0
+	)
+	rateTokens := wsRateBurst
+	lastRateAt := time.Now()
 
 	for {
 		raw, err := conn.ReadText(60 * time.Second)
 		if err != nil {
 			return
 		}
+		now := time.Now()
+		rateTokens += now.Sub(lastRateAt).Seconds() * wsRatePerSec
+		if rateTokens > wsRateBurst {
+			rateTokens = wsRateBurst
+		}
+		lastRateAt = now
+		if rateTokens < 1.0 {
+			errMsg, _ := json.Marshal(map[string]any{
+				"type":    "error",
+				"message": "rate limit exceeded",
+			})
+			_ = conn.WriteText(errMsg)
+			continue
+		}
+		rateTokens -= 1.0
+
 		var cmd ClientCommand
 		if err := json.Unmarshal(raw, &cmd); err != nil {
 			continue
@@ -325,6 +397,21 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				"serverTime": time.Now().UnixMilli(),
 			})
 			_ = conn.WriteText(pong)
+			continue
+		}
+		if isSpectator {
+			snap, cmdErr := room.HandleSpectatorCommand(sessionID, cmd)
+			if cmdErr != nil {
+				errMsg, _ := json.Marshal(map[string]any{
+					"type":    "error",
+					"message": cmdErr.Error(),
+				})
+				_ = conn.WriteText(errMsg)
+				continue
+			}
+			if b, err := json.Marshal(snap); err == nil {
+				room.Broadcast(b)
+			}
 			continue
 		}
 		snap, settlement, cmdErr := room.HandleCommand(playerID, cmd)
@@ -361,9 +448,29 @@ func (s *Server) runRoomLoop(room *Room) {
 			go s.deliverSettlement(*settlement)
 		}
 		if snap.Phase == "finished" {
+			s.scheduleRoomCleanup(room.BattleID, room)
 			return
 		}
 	}
+}
+
+func (s *Server) scheduleRoomCleanup(battleID string, target *Room) {
+	retention := finishedRoomRetention
+	if retention <= 0 {
+		s.mu.Lock()
+		if s.rooms[battleID] == target {
+			delete(s.rooms, battleID)
+		}
+		s.mu.Unlock()
+		return
+	}
+	time.AfterFunc(retention, func() {
+		s.mu.Lock()
+		if s.rooms[battleID] == target {
+			delete(s.rooms, battleID)
+		}
+		s.mu.Unlock()
+	})
 }
 
 func (s *Server) deliverSettlement(payload SettlementPayload) {

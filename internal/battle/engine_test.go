@@ -780,3 +780,383 @@ func TestV4SynergisticCuriosSchoolResonanceTurnRewindAndAIStances(t *testing.T) 
 		t.Fatalf("rewind_turn must be blocked on Challenge Card rooms")
 	}
 }
+
+func TestV6SpectatorDualLockAndTacticalPuzzleMode(t *testing.T) {
+	// 1. Spectator dual-lock: AllowSpectateChat=true allows cheers (blocks combat), AllowSpectateChat=false allows watching but blocks cheers!
+	allowTrue := true
+	roomOpen, err := NewRoom("bat_spec_open", CreateRoomRequest{
+		RoomCode:          "610001",
+		RegionID:          "huliyun",
+		DurationMinutes:   3,
+		AllowSpectateChat: &allowTrue,
+		Players:           []RoomPlayerSeed{{PlayerID: "p1", Nickname: "主战", SpiritID: "char_001"}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewRoom open: %v", err)
+	}
+	ch := make(chan []byte, 8)
+	sid, err := roomOpen.ConnectSpectator("spec_1", "围观道友", ch)
+	if err != nil {
+		t.Fatalf("ConnectSpectator failed: %v", err)
+	}
+	if snap := roomOpen.Snapshot(); !snap.AllowSpectateChat || snap.SpectatorCount != 1 {
+		t.Fatalf("expected allowSpectateChat=true spectatorCount=1, got %+v", snap)
+	}
+	// Combat command from spectator MUST be rejected
+	if _, err := roomOpen.HandleSpectatorCommand(sid, ClientCommand{Type: "action", Action: "basic"}); err == nil {
+		t.Fatalf("expected spectator combat action to be rejected")
+	}
+	// Preset cheer succeeds and enters RecentSignals
+	snapCheer, err := roomOpen.HandleSpectatorCommand(sid, ClientCommand{Type: "spectate_cheer", SignalCode: "cheer_break"})
+	if err != nil {
+		t.Fatalf("spectate_cheer failed: %v", err)
+	}
+	if len(snapCheer.RecentSignals) == 0 || snapCheer.RecentSignals[len(snapCheer.RecentSignals)-1].SignalCode != "cheer_break" {
+		t.Fatalf("expected cheer_break in RecentSignals, got %+v", snapCheer.RecentSignals)
+	}
+	// Immediate second cheer blocked by cooldown
+	if _, err := roomOpen.HandleSpectatorCommand(sid, ClientCommand{Type: "spectate_cheer", SignalCode: "cheer_nice"}); err == nil {
+		t.Fatalf("expected spectate cheer cooldown error")
+	}
+	roomOpen.DisconnectSpectator(sid)
+	if roomOpen.Snapshot().SpectatorCount != 0 {
+		t.Fatalf("expected spectatorCount=0 after disconnect")
+	}
+
+	// Dual-lock silent spectate: watching works, cheers blocked!
+	allowFalse := false
+	roomSilent, err := NewRoom("bat_spec_silent", CreateRoomRequest{
+		RoomCode:          "610002",
+		RegionID:          "huliyun",
+		DurationMinutes:   3,
+		AllowSpectateChat: &allowFalse,
+		Players:           []RoomPlayerSeed{{PlayerID: "p1", Nickname: "清静道友", SpiritID: "char_001"}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewRoom silent: %v", err)
+	}
+	sid2, err := roomSilent.ConnectSpectator("spec_2", "路人", make(chan []byte, 8))
+	if err != nil || roomSilent.Snapshot().SpectatorCount != 1 || roomSilent.Snapshot().AllowSpectateChat {
+		t.Fatalf("silent spectate setup invalid: err=%v snap=%+v", err, roomSilent.Snapshot())
+	}
+	if _, err := roomSilent.HandleSpectatorCommand(sid2, ClientCommand{Type: "spectate_cheer", SignalCode: "cheer_nice"}); err == nil {
+		t.Fatalf("expected cheer rejected when allowSpectateChat=false")
+	}
+
+	// 2. Tactical Puzzle Mode: banned action rejected, fail-closed turn-limit defeat, zero economic rewards, and clean victory!
+	puzFail, err := NewRoom("bat_puz_fail", CreateRoomRequest{
+		RoomCode: "PUZ001",
+		RegionID: "huliyun",
+		Puzzle: &PuzzleConfig{
+			PuzzleID:       "PUZ_test_fail",
+			Title:          "禁招一回合测",
+			SpecRevision:   2,
+			IsAuthorVerify: true,
+			MaxHeroTurns:   1,
+			HeroHPPercent:  80,
+			StartingOrbs:   6,
+			EnemyKind:      "boss",
+			EnemyCount:     1,
+			EnemyHPPercent: 100,
+			EnemyShield:    400,
+			EnemyCharging:  true,
+			BannedAction:   "skill3",
+		},
+		Players: []RoomPlayerSeed{{PlayerID: "p1", Nickname: "出题人", SpiritID: "char_001", SpiritLevel: 20}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewRoom puzzle fail: %v", err)
+	}
+	pSnap := puzFail.Snapshot()
+	if pSnap.PuzzleID != "PUZ_test_fail" || pSnap.PuzzleMaxTurns != 1 || pSnap.PuzzleBannedAction != "skill3" || pSnap.CanRewind {
+		t.Fatalf("unexpected puzzle snapshot: %+v", pSnap)
+	}
+	// Step until hero's turn
+	for i := 0; i < 40 && puzFail.Snapshot().ActiveActorID == ""; i++ {
+		puzFail.Step(100)
+	}
+	// Banned action rejected
+	if _, _, err := puzFail.HandleCommand("p1", ClientCommand{Type: "action", Action: "skill3"}); err == nil {
+		t.Fatalf("expected banned puzzle action skill3 to be rejected")
+	}
+	// Using basic fails to kill full-HP boss in 1 turn -> fail-closed defeat with 0 shards/coins/xp!
+	_, settleFail, err := puzFail.HandleCommand("p1", ClientCommand{Type: "action", Action: "basic"})
+	if err != nil {
+		t.Fatalf("puzzle basic action failed: %v", err)
+	}
+	if settleFail == nil || settleFail.Result != "defeat" || settleFail.SpiritShards != 0 || settleFail.CosmeticCoins != 0 || settleFail.PassXP != 0 {
+		t.Fatalf("expected fail-closed defeat with zero rewards, got %+v", settleFail)
+	}
+
+	// Solvable puzzle clears cleanly with PuzzleID/Rev/Verify metadata and 0 economic rewards!
+	puzWin, err := NewRoom("bat_puz_win", CreateRoomRequest{
+		RoomCode: "PUZ002",
+		RegionID: "huliyun",
+		Puzzle: &PuzzleConfig{
+			PuzzleID:       "PUZ_test_win",
+			Title:          "残血破阵一击",
+			SpecRevision:   1,
+			IsAuthorVerify: true,
+			MaxHeroTurns:   2,
+			HeroHPPercent:  100,
+			StartingOrbs:   8,
+			EnemyKind:      "mob",
+			EnemyCount:     1,
+			EnemyHPPercent: 10,
+			EnemyShield:    0,
+		},
+		Players: []RoomPlayerSeed{{PlayerID: "p1", Nickname: "出题人", SpiritID: "char_001", SpiritLevel: 1}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewRoom puzzle win: %v", err)
+	}
+	for i := 0; i < 40 && puzWin.Snapshot().ActiveActorID == ""; i++ {
+		puzWin.Step(100)
+	}
+	_, settleWin, err := puzWin.HandleCommand("p1", ClientCommand{Type: "action", Action: "skill1"})
+	if err != nil {
+		t.Fatalf("puzzle win action failed: %v", err)
+	}
+	if settleWin == nil || settleWin.Result != "victory" || settleWin.PuzzleID != "PUZ_test_win" || !settleWin.PuzzleIsVerify || settleWin.SpiritShards != 0 || settleWin.CosmeticCoins != 0 || settleWin.PassXP != 0 {
+		t.Fatalf("unexpected puzzle win settlement: %+v", settleWin)
+	}
+}
+
+func TestPuzzleRewindBlockedAndCurioOptionsAvoidDuplicates(t *testing.T) {
+	puzRoom, err := NewRoom("bat_puz_norewind", CreateRoomRequest{
+		RoomCode: "PUZNRW",
+		RegionID: "huliyun",
+		Puzzle: &PuzzleConfig{
+			PuzzleID:       "PUZ_norewind",
+			Title:          "残局禁悔棋测试",
+			SpecRevision:   1,
+			IsAuthorVerify: true,
+			MaxHeroTurns:   2,
+			HeroHPPercent:  100,
+			StartingOrbs:   8,
+			EnemyKind:      "mob",
+			EnemyCount:     1,
+			EnemyHPPercent: 80,
+		},
+		Players: []RoomPlayerSeed{{PlayerID: "p1", Nickname: "棋手", SpiritID: "char_001", SpiritLevel: 1}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewRoom puzzle: %v", err)
+	}
+	for i := 0; i < 40 && puzRoom.Snapshot().ActiveActorID == ""; i++ {
+		puzRoom.Step(100)
+	}
+	if _, _, err := puzRoom.HandleCommand("p1", ClientCommand{Type: "action", Action: "basic"}); err != nil {
+		t.Fatalf("puzzle basic action failed: %v", err)
+	}
+	if snap := puzRoom.Snapshot(); snap.CanRewind {
+		t.Fatalf("expected CanRewind=false in puzzle mode")
+	}
+	if _, _, err := puzRoom.HandleCommand("p1", ClientCommand{
+		Type:           "rewind_turn",
+		VoluntaryOptIn: true,
+		AdCompleted:    true,
+	}); err == nil {
+		t.Fatalf("expected direct rewind_turn command to be rejected in Tactical Puzzle rooms")
+	}
+
+	// Verify rollCurioOptionsLocked excludes already-owned ActiveCurios whenever >= 3 unowned curios remain
+	curioRoom, err := NewRoom("bat_curio_nodup", CreateRoomRequest{
+		RoomCode:        "CURIO1",
+		RegionID:        "huliyun",
+		DurationMinutes: 6,
+		Players:         []RoomPlayerSeed{{PlayerID: "p1", Nickname: "道友", SpiritID: "char_001", SpiritLevel: 5}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewRoom curio: %v", err)
+	}
+	curioRoom.mu.Lock()
+	ownedCount := len(CurioCatalog) - 3
+	ownedSet := make(map[string]bool, ownedCount)
+	for i := 0; i < ownedCount; i++ {
+		curioRoom.ActiveCurios = append(curioRoom.ActiveCurios, CurioCatalog[i])
+		ownedSet[CurioCatalog[i].ID] = true
+	}
+	for trial := 0; trial < 10; trial++ {
+		opts := curioRoom.rollCurioOptionsLocked()
+		if len(opts) != 3 {
+			curioRoom.mu.Unlock()
+			t.Fatalf("expected 3 curio options, got %d", len(opts))
+		}
+		seenOpt := make(map[string]bool, 3)
+		for _, opt := range opts {
+			if ownedSet[opt.ID] {
+				curioRoom.mu.Unlock()
+				t.Fatalf("rollCurioOptionsLocked offered already-owned curio %s", opt.ID)
+			}
+			if seenOpt[opt.ID] {
+				curioRoom.mu.Unlock()
+				t.Fatalf("rollCurioOptionsLocked offered duplicate option %s", opt.ID)
+			}
+			seenOpt[opt.ID] = true
+		}
+	}
+	curioRoom.mu.Unlock()
+}
+
+func TestBroadcastDisconnectNoPanicAndRoomEviction(t *testing.T) {
+	oldRetention := finishedRoomRetention
+	finishedRoomRetention = 25 * time.Millisecond
+	t.Cleanup(func() { finishedRoomRetention = oldRetention })
+
+	srv := NewServer(ServerConfig{
+		SharedSecret: "test-secret",
+		TickInterval: 20 * time.Millisecond,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	body, _ := json.Marshal(CreateRoomRequest{
+		RoomCode:        "SOAK01",
+		RegionID:        "huliyun",
+		DurationMinutes: 3,
+		Players:         []RoomPlayerSeed{{PlayerID: "p1", Nickname: "并发测", SpiritID: "char_001"}},
+	})
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/internal/rooms", bytes.NewReader(body))
+	req.Header.Set("X-Huli-Secret", "test-secret")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create room failed: err=%v resp=%v", err, resp)
+	}
+	var created CreateRoomResponse
+	_ = json.NewDecoder(resp.Body).Decode(&created)
+	_ = resp.Body.Close()
+
+	wsAddr := strings.TrimPrefix(ts.URL, "http://")
+	wsPath := "/ws?battleId=" + created.BattleID + "&playerId=p1&ticket=" + created.Tickets[0].Ticket
+
+	// Hammer Broadcast while repeatedly connecting/disconnecting WebSocket clients under -race.
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		srv.mu.RLock()
+		rm := srv.rooms[created.BattleID]
+		srv.mu.RUnlock()
+		payload := []byte(`{"type":"snapshot","phase":"active"}`)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				if rm != nil {
+					rm.Broadcast(payload)
+				}
+			}
+		}
+	}()
+
+	for i := 0; i < 6; i++ {
+		c, _ := dialTestWS(t, wsAddr, wsPath)
+		time.Sleep(5 * time.Millisecond)
+		_ = c.Close()
+	}
+	close(stop)
+	wg.Wait()
+
+	// Finish room and verify eviction removes it from s.rooms after retention window.
+	srv.mu.RLock()
+	rm := srv.rooms[created.BattleID]
+	srv.mu.RUnlock()
+	rm.mu.Lock()
+	rm.finishLocked("victory")
+	rm.mu.Unlock()
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		srv.mu.RLock()
+		_, exists := srv.rooms[created.BattleID]
+		srv.mu.RUnlock()
+		if !exists {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("expected finished room %s to be evicted from s.rooms", created.BattleID)
+}
+
+func TestWebSocketInboundRateLimitRejectsFlood(t *testing.T) {
+	srv := NewServer(ServerConfig{
+		SharedSecret: "rl-secret",
+		TickInterval: 200 * time.Millisecond,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	body, _ := json.Marshal(CreateRoomRequest{
+		RoomCode:        "RATELM",
+		RegionID:        "huliyun",
+		DurationMinutes: 3,
+		Players:         []RoomPlayerSeed{{PlayerID: "p1", Nickname: "限流测", SpiritID: "char_001"}},
+	})
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/internal/rooms", bytes.NewReader(body))
+	req.Header.Set("X-Huli-Secret", "rl-secret")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create room failed: err=%v resp=%v", err, resp)
+	}
+	var created CreateRoomResponse
+	_ = json.NewDecoder(resp.Body).Decode(&created)
+	_ = resp.Body.Close()
+
+	wsAddr := strings.TrimPrefix(ts.URL, "http://")
+	c, br := dialTestWS(t, wsAddr, "/ws?battleId="+created.BattleID+"&playerId=p1&ticket="+created.Tickets[0].Ticket)
+	defer c.Close()
+
+	// Send 50 rapid ping commands to exceed the 40-message burst cap
+	pingPayload := []byte(`{"type":"ping","clientTime":123}`)
+	for i := 0; i < 50; i++ {
+		writeMaskedClientTextFrame(t, c, pingPayload)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	sawRateLimit := false
+	for i := 0; i < 80; i++ {
+		msg := readServerTextFrame(t, br)
+		if strings.Contains(string(msg), "rate limit exceeded") {
+			sawRateLimit = true
+			break
+		}
+	}
+	if !sawRateLimit {
+		t.Fatal("expected WebSocket flood to trigger rate limit exceeded error")
+	}
+}
+
+func TestWoodWeekSoloSupportNoResonanceNeverStalemates(t *testing.T) {
+	room, err := NewRoom("bat_wood_nostall", CreateRoomRequest{
+		RoomCode:        "WOOD01",
+		RegionID:        "yunfeng",
+		DurationMinutes: 3,
+		FormationID:     "yunchui",
+		WeeklyAffixID:   "wuxing_wood",
+		VowMask:         2, // vow_no_resonance
+		Players: []RoomPlayerSeed{
+			{PlayerID: "solo_healer", Nickname: "铃溪独行", SpiritID: "char_004", SpiritLevel: 15},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewRoom wood solo: %v", err)
+	}
+	_, _, _ = room.HandleCommand("solo_healer", ClientCommand{Type: "toggle_auto"})
+
+	var settlement *SettlementPayload
+	for step := 0; step < 1600 && settlement == nil; step++ {
+		snap, s := room.Step(200)
+		if s != nil {
+			settlement = s
+			break
+		}
+		if snap.Phase == "curio_vote" && len(snap.CurioOptions) > 0 {
+			_, _, _ = room.HandleCommand("solo_healer", ClientCommand{Type: "curio_vote", CurioID: snap.CurioOptions[0].ID})
+		}
+	}
+	if settlement == nil {
+		t.Fatal("expected solo healer in wuxing_wood + vow_no_resonance to finish decisively without stalemating")
+	}
+}

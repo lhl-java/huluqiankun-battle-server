@@ -73,19 +73,40 @@ func Upgrade(w http.ResponseWriter, r *http.Request) (*Conn, error) {
 	}, nil
 }
 
-// ReadText reads the next text message, automatically replying to Ping control frames.
+// ReadText reads the next text/binary message (supporting RFC 6455 fragmented frames
+// via OpContinuation) and automatically replies to interleaved Ping control frames.
 func (c *Conn) ReadText(timeout time.Duration) ([]byte, error) {
+	var msgBuf []byte
+	inFrag := false
 	for {
 		if timeout > 0 {
 			_ = c.netConn.SetReadDeadline(time.Now().Add(timeout))
 		}
-		op, payload, err := c.readFrame()
+		fin, op, payload, err := c.readFrame()
 		if err != nil {
 			return nil, err
 		}
 		switch op {
 		case OpText, OpBinary:
-			return payload, nil
+			if inFrag {
+				return nil, errors.New("unexpected new data frame while fragmented message in progress")
+			}
+			if fin {
+				return payload, nil
+			}
+			msgBuf = append(msgBuf[:0], payload...)
+			inFrag = true
+		case OpContinuation:
+			if !inFrag {
+				return nil, errors.New("unexpected websocket continuation frame")
+			}
+			if len(msgBuf)+len(payload) > maxFrameSize {
+				return nil, fmt.Errorf("fragmented websocket message too large: %d", len(msgBuf)+len(payload))
+			}
+			msgBuf = append(msgBuf, payload...)
+			if fin {
+				return msgBuf, nil
+			}
 		case OpPing:
 			_ = c.writeFrame(OpPong, payload)
 		case OpPong:
@@ -116,11 +137,12 @@ func (c *Conn) Close() error {
 	return err
 }
 
-func (c *Conn) readFrame() (byte, []byte, error) {
+func (c *Conn) readFrame() (bool, byte, []byte, error) {
 	var hdr [2]byte
 	if _, err := io.ReadFull(c.br, hdr[:]); err != nil {
-		return 0, nil, err
+		return false, 0, nil, err
 	}
+	fin := (hdr[0] & 0x80) != 0
 	op := hdr[0] & 0x0F
 	masked := (hdr[1] & 0x80) != 0
 	length := uint64(hdr[1] & 0x7F)
@@ -129,31 +151,31 @@ func (c *Conn) readFrame() (byte, []byte, error) {
 	case 126:
 		var ext [2]byte
 		if _, err := io.ReadFull(c.br, ext[:]); err != nil {
-			return 0, nil, err
+			return false, 0, nil, err
 		}
 		length = uint64(binary.BigEndian.Uint16(ext[:]))
 	case 127:
 		var ext [8]byte
 		if _, err := io.ReadFull(c.br, ext[:]); err != nil {
-			return 0, nil, err
+			return false, 0, nil, err
 		}
 		length = binary.BigEndian.Uint64(ext[:])
 	}
 	if length > maxFrameSize {
-		return 0, nil, fmt.Errorf("websocket frame too large: %d", length)
+		return false, 0, nil, fmt.Errorf("websocket frame too large: %d", length)
 	}
 
 	var maskKey [4]byte
 	if masked {
 		if _, err := io.ReadFull(c.br, maskKey[:]); err != nil {
-			return 0, nil, err
+			return false, 0, nil, err
 		}
 	}
 
 	payload := make([]byte, length)
 	if length > 0 {
 		if _, err := io.ReadFull(c.br, payload); err != nil {
-			return 0, nil, err
+			return false, 0, nil, err
 		}
 		if masked {
 			for i := range payload {
@@ -161,7 +183,7 @@ func (c *Conn) readFrame() (byte, []byte, error) {
 			}
 		}
 	}
-	return op, payload, nil
+	return fin, op, payload, nil
 }
 
 func (c *Conn) writeFrame(op byte, payload []byte) error {
